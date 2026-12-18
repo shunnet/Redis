@@ -1983,6 +1983,10 @@ namespace Snet.Redis
         /// 保留主题的 Redis 哈希标签，确保 Lua 涉及的键在同一槽。分片规则属于存储格式，不随配置改变。
         /// </summary>
         private static RedisKey GetDedupKey(string key, byte[] bytes)
+            => GetDedupKey(key, bytes.AsSpan());
+
+        /// <summary>按原始 16 字节 ID 计算分片，不把随消息变化的摘要纳入路由。</summary>
+        private static RedisKey GetDedupKey(string key, ReadOnlySpan<byte> bytes)
         {
             Span<byte> digest = stackalloc byte[32];
             SHA256.HashData(bytes, digest);
@@ -2114,9 +2118,11 @@ namespace Snet.Redis
         private const string AppendBatchScript = DedupWriteScript + AppendBodyScript + """
             local conflicts, failures = 0, 0
             for i = 2, #KEYS, 2 do
-                local j = i * 2 - 2
+                -- 旧键末尾已有完整的十六进制 ID。固定长度头依次为原始 ID 和 SHA256，正文不参与切分。
+                local header = ARGV[i+1]
                 bucket = KEYS[i+1]
-                local ok, value = pcall(append, KEYS[i], ARGV[j], ARGV[j+1], ARGV[j+2], ARGV[1], ARGV[j+3])
+                local ok, value = pcall(append, KEYS[i], string.sub(KEYS[i], -32), ARGV[i],
+                    string.sub(header, 17), ARGV[1], string.sub(header, 1, 16))
                 if not ok or type(value) ~= 'number' then
                     failures = failures + 2^(i/2-1)
                 elseif value < 0 then
@@ -2206,20 +2212,21 @@ namespace Snet.Redis
         {
             string key = GetStreamKey(writes[0].Item.Topic);
             var keys = new RedisKey[1 + writes.Length * 2];
-            var values = new RedisValue[1 + writes.Length * 4];
+            var values = new RedisValue[keys.Length];
             keys[0] = key;
             values[0] = session.DedupSeconds;
             for (int i = 0; i < writes.Length; i++)
             {
                 var item = writes[i].Item;
-                string id = item.Id.ToString("N");
-                byte[] field = item.Id.ToByteArray();
-                keys[1 + i * 2] = $"{key}:sent:{id}";
-                keys[2 + i * 2] = GetDedupKey(key, field);
-                values[1 + i * 4] = id;
-                values[2 + i * 4] = item.Payload;
-                values[3 + i * 4] = SHA256.HashData(item.Payload);
-                values[4 + i * 4] = field;
+                // 减少重复的 ID 文本、参数和数组分配。Redis 的键、字段、消息正文格式保持不变。
+                int offset = 1 + i * 2;
+                var header = new byte[16 + SHA256.HashSizeInBytes];
+                item.Id.TryWriteBytes(header);
+                SHA256.HashData(item.Payload, header.AsSpan(16));
+                keys[offset] = $"{key}:sent:{item.Id:N}";
+                keys[offset + 1] = GetDedupKey(key, header.AsSpan(0, 16));
+                values[offset] = item.Payload;
+                values[offset + 1] = header;
             }
 
             var reply = await session.Db.ScriptEvaluateAsync(AppendBatchScript, keys, values).ConfigureAwait(false);
@@ -2680,13 +2687,35 @@ namespace Snet.Redis
             """;
 
         /// <summary>
-        /// 同一主题保持回调串行。上一条确认发出后立即领取下一条，在执行下一次回调前等待确认结果。
-        /// 任意时刻最多一条确认在途，批次结束、异常和退订均等待收尾，断线时未确认条目由消费组恢复。
+        /// 同主题确认和领取共用一次请求。两段逻辑使用各自的键、参数及所有权令牌，沿用单条脚本。
+        /// 只有上一条确认成功才领取下一条。若后半段失败，已完成标记允许调用方安全复核前一条。
+        /// </summary>
+        private const string AdvanceScript = """
+            local function confirm(KEYS, ARGV)
+            """ + "\n" + ConfirmScript + "\n" + """
+            end
+            local function acquire(KEYS, ARGV)
+            """ + "\n" + AcquireScript + "\n" + """
+            end
+            local result = confirm({KEYS[1], KEYS[2], KEYS[3], KEYS[4]},
+                {ARGV[1], ARGV[2], ARGV[3], 'ack', ARGV[4], ARGV[5], ARGV[6]})
+            if result ~= 1 then return -1 end
+            return acquire({KEYS[1], KEYS[5], KEYS[6], KEYS[7]},
+                {ARGV[1], ARGV[7], ARGV[8], ARGV[9], ARGV[10], ARGV[11]})
+            """;
+
+        /// <summary>仅在当前读取批次内保存一条已由业务接受、尚待 Redis 确认的消息。</summary>
+        private readonly record struct StreamReceipt(RedisKey[] Keys, RedisValue EntryId, string Owner,
+            byte[] Field, byte[] Digest);
+
+        /// <summary>
+        /// 同一主题串行回调。已接受的上一条与下一条领取一起提交，先确认、再领取，最后执行回调。
+        /// 遇到无效条目、断线或批次结束时，沿用独立确认路径收尾；未接受的条目立即释放租约。
         /// </summary>
         private async Task DeliverBatchAsync(StreamSession session, string topic, string key, StreamEntry[] entries,
             CancellationToken token)
         {
-            Task confirmation = Task.CompletedTask;
+            StreamReceipt? pending = null;
             string encodedGroup = Uri.EscapeDataString(session.Group);
             try
             {
@@ -2704,13 +2733,27 @@ namespace Snet.Redis
                         legacy, GetDedupKey(key, field)];
                     string owner = Guid.NewGuid().ToString("N");
                     long started = Environment.TickCount64;
-                    var acquired = await session.Db.ScriptEvaluateAsync(AcquireScript, keys,
-                        [session.Group, entry.Id, owner, session.IdleMs, field, digest]).ConfigureAwait(false);
-                    await confirmation.ConfigureAwait(false);
+                    RedisResult acquired;
+                    if (pending is { } previous)
+                    {
+                        // 网络异常或脚本执行中断时保留 pending，由 finally 按原令牌幂等确认。
+                        acquired = await session.Db.ScriptEvaluateAsync(AdvanceScript,
+                            [key, previous.Keys[1], previous.Keys[2], previous.Keys[3], keys[1], keys[2], keys[3]],
+                            [session.Group, previous.EntryId, previous.Owner, session.DedupSeconds, previous.Field,
+                                previous.Digest, entry.Id, owner, session.IdleMs, field, digest]).ConfigureAwait(false);
+                        pending = null;
+                        if ((long)acquired < 0)
+                            throw new InvalidOperationException("消息处理权已过期");
+                    }
+                    else
+                    {
+                        acquired = await session.Db.ScriptEvaluateAsync(AcquireScript, keys,
+                            [session.Group, entry.Id, owner, session.IdleMs, field, digest]).ConfigureAwait(false);
+                    }
                     if ((long)acquired != 1)
                         continue;
 
-                    // 上次确认在断线时可能重试很久。等待过长必须先校验并续租，不能使用过期的领取结果。
+                    // 确认或领取等待过长时，必须先校验并续租，不能使用过期的领取结果。
                     if (Environment.TickCount64 - started >= session.IdleMs / 3)
                     {
                         var renewed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
@@ -2731,14 +2774,18 @@ namespace Snet.Redis
                     finally
                     {
                         deliveries.TryRemove(data, out _);
-                        if (!token.IsCancellationRequested)
-                            confirmation = FinishDeliveryAsync(session, keys, entry.Id, owner, field, digest, accepted, token);
+                        if (accepted && !token.IsCancellationRequested)
+                            pending = new StreamReceipt(keys, entry.Id, owner, field, digest);
+                        else if (!token.IsCancellationRequested)
+                            await FinishDeliveryAsync(session, keys, entry.Id, owner, field, digest, false, token).ConfigureAwait(false);
                     }
                 }
             }
             finally
             {
-                await confirmation.ConfigureAwait(false);
+                if (pending is { } last)
+                    await FinishDeliveryAsync(session, last.Keys, last.EntryId, last.Owner, last.Field,
+                        last.Digest, true, token).ConfigureAwait(false);
             }
         }
 
@@ -2779,7 +2826,8 @@ namespace Snet.Redis
         private static async Task FinishDeliveryAsync(StreamSession session, RedisKey[] keys, RedisValue entryId,
             string owner, byte[] field, byte[] digest, bool accepted, CancellationToken token)
         {
-            while (!token.IsCancellationRequested)
+            // 已在有效回调中登记的确认至少尝试提交一次。退订只终止后续重试，避免取消落在两条消息之间时遗漏确认。
+            do
             {
                 try
                 {
@@ -2793,7 +2841,7 @@ namespace Snet.Redis
                 {
                     await Task.Delay(200, token).ConfigureAwait(false);
                 }
-            }
+            } while (!token.IsCancellationRequested);
         }
 
         /// <summary>错误通过 IMq 信息事件传递，不记录载荷、连接字符串或待发文件内容。</summary>

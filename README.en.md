@@ -130,4 +130,14 @@ An instance with active Stream subscriptions sends the first message immediately
 
 Deduplication uses up to 256 hash shards per topic and compares complete IDs and payload digests. Measure publish latency and time to drain acknowledgements separately. Smaller bursts can wait for the first reply. The batch size does not limit total outstanding calls.
 
+Batched writes reuse the full ID text at the end of the legacy deduplication key. The 16-byte binary ID and 32-byte SHA-256 digest travel in one Lua argument, separate from the payload. Stream entries, shard routing and stored deduplication records keep their existing formats. No migration or configuration change is required.
+
+Each subscription processes a read batch serially. After the handler accepts a message, one script can commit its acknowledgement and acquire the next message. The next handler runs only after the previous acknowledgement succeeds. The last acknowledgement is sent separately. If a disconnect obscures the result, the plugin checks the previous acknowledgement using the original lease token and completion record. The group can reclaim unfinished messages.
+
+#### Comparing performance
+
+- Keep payload size, topic, deduplication window and Redis persistence settings fixed. Test 32 and 128 concurrent publishers separately. Record per-call publish P95, messages published per second, group lag and pending entries.
+- Measure end-to-end throughput from the first publish until all messages have been handled and the pending count reaches zero. Count offline outbox writes separately from delivered messages.
+- Alternate versions and separate isolated runs from shared-host workloads. If increasing publish concurrency causes sustained backlog, check handler duration, Redis execution time and disk sync latency.
+
 [Project website](https://snet.cn) · [StackExchange.Redis](https://stackexchange.github.io/StackExchange.Redis/) · [MIT license](LICENSE)
