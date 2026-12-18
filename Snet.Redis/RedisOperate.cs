@@ -1948,20 +1948,40 @@ namespace Snet.Redis
 
                     var subscriber = client.GetSubscriber();
                     var channel = RedisChannel.Literal(topic);
-                    ChannelMessageQueue? queue = null;
+                    // 原生回调仍在监听同一频道时，SDK 会复用订阅，不再发送 SUBSCRIBE。
+                    // 在订阅连接上等待一次往返，先处理已在途的旧消息，避免交给新队列。
+                    if (subscriber.SubscribedEndpoint(channel) != null)
+                    {
+                        await subscriber.PingAsync().ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                    }
+
+                    // SDK 在收到 SUBSCRIBE 确认前就登记本地订阅。队列重载超时时拿不到队列句柄，
+                    // 无法单独撤销它。先用可精确移除的临时处理器等待确认，再接入有序队列。
+                    Action<RedisChannel, RedisValue> pending = static (_, _) => { };
                     try
                     {
-                        queue = await subscriber.SubscribeAsync(channel).ConfigureAwait(false);
+                        await subscriber.SubscribeAsync(channel, pending).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        // 此时频道已订阅，添加队列只需本地登记，不再等待第二次网络确认。
+                        var queue = subscriber.Subscribe(channel, CommandFlags.FireAndForget);
                         subscriptions[topic] = queue;
-                        queue.OnMessage(item => DispatchAsync(topic, queue, item.Message));
+                        try
+                        {
+                            queue.OnMessage(item => DispatchAsync(topic, queue, item.Message));
+                        }
+                        catch
+                        {
+                            subscriptions.TryRemove(topic, out _);
+                            queue.Unsubscribe(CommandFlags.FireAndForget);
+                            throw;
+                        }
                     }
-                    catch
+                    finally
                     {
-                        // 只撤销本次队列，不能按频道清空旧 Subscribe 注册的处理器。
-                        subscriptions.TryRemove(topic, out _);
-                        if (queue != null)
-                            await queue.UnsubscribeAsync().ConfigureAwait(false);
-                        throw;
+                        // 失败时也必须清除 SDK 本地登记，避免重连后恢复无人消费的频道。
+                        // 始终指定处理器，保留同一频道上旧 Subscribe 接口注册的回调。
+                        subscriber.Unsubscribe(channel, pending, CommandFlags.FireAndForget);
                     }
                 }
                 finally
@@ -1997,7 +2017,18 @@ namespace Snet.Redis
                     if (!subscriptions.TryGetValue(topic, out var queue))
                         return await EndOperateAsync(false, "此主题不存在", token: token).ConfigureAwait(false);
 
-                    await queue.UnsubscribeAsync().ConfigureAwait(false);
+                    try
+                    {
+                        await queue.UnsubscribeAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // SDK 会先移除本地队列再等待服务端确认。确认超时后对同一队列补做本地清理，
+                        // 清理成功才删除登记，允许重新订阅，同时向调用方报告原始失败。
+                        queue.Unsubscribe(CommandFlags.FireAndForget);
+                        subscriptions.TryRemove(topic, out _);
+                        throw;
+                    }
                     subscriptions.TryRemove(topic, out _);
                 }
                 finally
