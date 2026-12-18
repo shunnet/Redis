@@ -6,6 +6,7 @@ using Snet.Utility;
 using StackExchange.Redis;
 using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -29,7 +30,7 @@ namespace Snet.Redis
         protected override string CN => "Redis";
 
         /// <inheritdoc/>
-        protected override string CD => "通过 Redis Pub/Sub 发布与订阅实时消息";
+        protected override string CD => "Redis Pub/Sub 实时广播与 Streams 可靠传输";
 
         /// <summary>供 SNET 扫描插件和读取参数定义使用。</summary>
         public RedisOperate() { }
@@ -78,6 +79,9 @@ namespace Snet.Redis
         {
             /// <summary>未能进入操作时默认值为空。</summary>
             public IDatabase? Database { get; } = database;
+
+            /// <summary>与数据库同时获取的传输配置，防止在途发布误用重开后的待发目录。</summary>
+            public StreamSession? Session { get; } = owner.streams;
 
             /// <summary>旧发布订阅接口允许 SDK 在暂时断线期间处理命令，显式关闭后给出明确异常。</summary>
             public ISubscriber Subscriber => Database?.Multiplexer.GetSubscriber()
@@ -150,6 +154,11 @@ namespace Snet.Redis
                         string.IsNullOrWhiteSpace(basics.ConnectStr) || !Enum.IsDefined(basics.ResponseType))
                         return await EndOperateAsync(false, "Redis 实例标识、连接字符串或响应类型无效", token: token).ConfigureAwait(false);
 
+                    if (!Enum.IsDefined(basics.TransportMode) || (basics.TransportMode == RedisTransportMode.Streams &&
+                        (string.IsNullOrWhiteSpace(basics.StreamGroup) || basics.StreamClaimIdleMs < 1000 ||
+                         basics.StreamDedupSeconds < 1 || basics.StreamOutboxCapacity < 1)))
+                        return await EndOperateAsync(false, "Streams 消费组、接管间隔、去重窗口或待发容量无效", token: token).ConfigureAwait(false);
+
                     token.ThrowIfCancellationRequested();
                     // SDK 不支持连接取消，等连接返回后再检查，避免遗留无人持有的连接。
                     var client = await ConnectionMultiplexer.ConnectAsync(basics.ConnectStr).ConfigureAwait(false);
@@ -163,8 +172,10 @@ namespace Snet.Redis
                     try
                     {
                         var selected = client.GetDatabase(basics.DataBaseID);
+                        StreamSession? session = basics.TransportMode == RedisTransportMode.Streams ? OpenStreams(selected, basics) : null;
                         lock (operationLock)
                         {
+                            streams = session;
                             database = selected;
                             conn = client;
                         }
@@ -175,6 +186,8 @@ namespace Snet.Redis
                         throw;
                     }
                     AddRegisterEvent();
+                    if (streams is { } active)
+                        replay = Task.Run(() => ReplayAsync(active));
                 }
                 finally
                 {
@@ -214,10 +227,13 @@ namespace Snet.Redis
                     if (client == null)
                         return await EndOperateAsync(hardClose, "未连接", token: token).ConfigureAwait(false);
 
+                    StreamSession? session;
                     Task pending;
                     lock (operationLock)
                     {
                         closing = true;
+                        session = streams;
+                        streams = null;
                         conn = null;
                         drained = activeOperations == 0 ? null : new(TaskCreationOptions.RunContinuationsAsynchronously);
                         pending = drained?.Task ?? Task.CompletedTask;
@@ -228,11 +244,19 @@ namespace Snet.Redis
                         RemoveRegisterEvent(client);
                         try
                         {
+                            if (session.HasValue)
+                                await StopStreamsAsync(session.Value).ConfigureAwait(false);
                             // 限制等待时间，避免用户提供的惰性枚举或序列化代码阻塞释放。
                             await pending.WaitAsync(TimeSpan.FromMilliseconds(client.TimeoutMilliseconds)).ConfigureAwait(false);
                         }
                         finally
                         {
+                            // 释放前允许在途的离线写入完成；超时后禁止旧调用向新会话追加文件。
+                            if (session is { } active)
+                            {
+                                lock (active.Lease)
+                                    active.Lease.Dispose();
+                            }
                             try
                             {
                                 // 连接由本实例独占。完成 SDK 队列并移除原生回调，防止外部保留连接时引用插件。
@@ -1872,6 +1896,422 @@ namespace Snet.Redis
 
         #endregion Key 操作
 
+        #region Redis Streams 可靠传输
+
+        /// <summary>本地待发记录。重放时必须沿用原始消息 ID，不能按内容合并独立发布。</summary>
+        private readonly record struct StreamRecord(string Topic, Guid Id, byte[] Payload);
+
+        /// <summary>一次打开期间的不可变路由配置及专属资源，避免热更新或重开导致消息跨库。</summary>
+        private readonly record struct StreamSession(
+            IDatabase Db, string Group, string Consumer, int IdleMs, int DedupSeconds, ResponseType Response,
+            FileStream Lease, ConcurrentQueue<string> Pending, SemaphoreSlim Slots, CancellationTokenSource Stop);
+
+        /// <summary>与当前连接一起在 operationLock 保护下发布和摘除。</summary>
+        private StreamSession? streams;
+
+        /// <summary>仅在 lifecycle 内增删，每个主题最多有一个活动消费任务。</summary>
+        private readonly Dictionary<string, (CancellationTokenSource Stop, Task Worker)> readers = new(StringComparer.Ordinal);
+
+        /// <summary>本机待发文件补发任务，关闭时停止，未完成的记录由下次打开继续处理。</summary>
+        private Task replay = Task.CompletedTask;
+
+        /// <summary>仅保留正在回调的事件，确认关联事件实例，不能跨消息或跨实例确认。</summary>
+        private readonly ConcurrentDictionary<EventDataResult, (Guid Id, bool Accepted)> deliveries = new();
+
+        /// <summary>获取当前 Streams 消息的业务 ID，业务端可在同一事务中记录该 ID 并执行业务操作。</summary>
+        /// <param name="data">当前 OnDataEvent 或 OnDataEventAsync 的事件参数。</param>
+        /// <returns>非本实例的活动 Streams 消息返回 null。</returns>
+        public Guid? GetStreamMessageId(EventDataResult data)
+            => deliveries.TryGetValue(data, out var delivery) ? delivery.Id : null;
+
+        /// <summary>
+        /// 在业务处理成功后、事件返回前调用。所有回调正常结束且事件状态为成功时，插件才向 Redis 提交 XACK。
+        /// 未确认、处理异常或状态为失败时保留待处理消息，超过空闲间隔后重试。
+        /// </summary>
+        /// <param name="data">本次消费事件。多个处理器共用一次确认，应由完成业务提交的处理器负责确认。</param>
+        /// <returns>是否已为活动事件登记确认意图，不代表 Redis 已收到 XACK。</returns>
+        public bool Acknowledge(EventDataResult data)
+            => deliveries.TryGetValue(data, out var value) && deliveries.TryUpdate(data, (value.Id, true), value);
+
+        /// <summary>生成流键。同一主题的流与去重键使用相同的 Redis 集群哈希标签，独立于普通存储 TAG。</summary>
+        /// <param name="topic">逻辑主题。</param>
+        /// <returns>Redis 中的物理流键。</returns>
+        public static string GetStreamKey(string topic)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(topic);
+            return $"Snet:Streams:{{{Uri.EscapeDataString(topic)}}}";
+        }
+
+        /// <summary>打开实例独占的待发目录，恢复上次已提交但尚未收到服务器确认的记录。</summary>
+        private static StreamSession OpenStreams(IDatabase db, Basics options)
+        {
+            string root = string.IsNullOrWhiteSpace(options.StreamOutboxDirectory)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Snet.Redis", "Outbox")
+                : Path.GetFullPath(options.StreamOutboxDirectory);
+            string endpoints = string.Join(",", db.Multiplexer.GetEndPoints(true).Select(x => x.ToString()).Order(StringComparer.Ordinal));
+            string identity = $"{endpoints}\n{db.Database}\n{options.SN}";
+            string path = Path.Combine(root, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity))));
+            Directory.CreateDirectory(path);
+            var lease = new FileStream(Path.Combine(path, "owner.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            try
+            {
+                var files = Directory.GetFiles(path, "*.pending");
+                Array.Sort(files, StringComparer.Ordinal);
+                if (files.Length > options.StreamOutboxCapacity)
+                    throw new InvalidOperationException("待发消息数量超过当前容量");
+                return new StreamSession(db, options.StreamGroup, options.SN, options.StreamClaimIdleMs,
+                    options.StreamDedupSeconds, options.ResponseType, lease, new(files),
+                    new(options.StreamOutboxCapacity - files.Length, options.StreamOutboxCapacity), new());
+            }
+            catch
+            {
+                lease.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>一次脚本完成去重判断和追加。相同 ID 重试不再追加，不同内容误用同一 ID 时拒绝覆盖。</summary>
+        private const string AppendScript = """
+            local previous = redis.call('GET', KEYS[2])
+            if previous then
+                if previous ~= ARGV[3] then return -1 end
+                return 0
+            end
+            redis.call('XADD', KEYS[1], '*', 'id', ARGV[1], 'data', ARGV[2])
+            redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[4])
+            return 1
+            """;
+
+        /// <summary>消息内容按原始字节写入；散列仅用于检测消息 ID 冲突，不参与身份生成。</summary>
+        private static async Task AppendStreamAsync(StreamSession session, StreamRecord item)
+        {
+            string key = GetStreamKey(item.Topic);
+            string id = item.Id.ToString("N");
+            var result = await session.Db.ScriptEvaluateAsync(AppendScript, [key, $"{key}:sent:{id}"],
+                [id, item.Payload, SHA256.HashData(item.Payload), session.DedupSeconds]).ConfigureAwait(false);
+            if ((long)result < 0)
+                throw new InvalidDataException("消息 ID 已用于其他内容");
+        }
+
+        /// <summary>临时断线、超时、服务启动和切换主节点时，允许沿用同一消息 ID 重试。</summary>
+        private static bool IsTransient(Exception error)
+            => error is RedisConnectionException or TimeoutException ||
+               error is RedisServerException server && (server.Message.StartsWith("LOADING", StringComparison.Ordinal) ||
+                   server.Message.StartsWith("TRYAGAIN", StringComparison.Ordinal) ||
+                   server.Message.StartsWith("READONLY", StringComparison.Ordinal));
+
+        /// <summary>仅在连接中断或提交结果未知时本地持久化。临时文件刷盘后同目录改名，避免重放半条消息。</summary>
+        private static async Task<bool> SendStreamAsync(StreamSession session, StreamRecord item, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (session.Db.Multiplexer.IsConnected)
+            {
+                try
+                {
+                    await AppendStreamAsync(session, item).ConfigureAwait(false);
+                    return true;
+                }
+                catch (Exception ex) when (IsTransient(ex))
+                {
+                    // 提交结果可能未知，此后不响应调用方取消，按原 ID 落盘并幂等重放。
+                }
+            }
+
+            if (!session.Slots.Wait(0))
+                throw new IOException("本地待发容量已满");
+            string name = $"{DateTime.UtcNow.Ticks:D19}-{Guid.NewGuid():N}";
+            string path = Path.Combine(Path.GetDirectoryName(session.Lease.Name)!, name);
+            try
+            {
+                await using (var file = new FileStream(path + ".tmp", FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, 16384, FileOptions.Asynchronous | FileOptions.WriteThrough))
+                {
+                    await JsonSerializer.SerializeAsync(file, item).ConfigureAwait(false);
+                    file.Flush(true);
+                }
+                lock (session.Lease)
+                {
+                    if (!session.Lease.CanWrite)
+                        throw new IOException("待发目录已关闭");
+                    File.Move(path + ".tmp", path + ".pending");
+                }
+                session.Pending.Enqueue(path + ".pending");
+                return false;
+            }
+            catch
+            {
+                session.Slots.Release();
+                File.Delete(path + ".tmp");
+                throw;
+            }
+        }
+
+        /// <summary>有界并行补发，只有 Redis 确认写入或确认重复后才删除本机记录。坏文件保留并报告。</summary>
+        private async Task ReplayAsync(StreamSession session)
+        {
+            var token = session.Stop.Token;
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    if (session.Pending.IsEmpty || !session.Db.Multiplexer.IsConnected)
+                    {
+                        await Task.Delay(200, token).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    int count = Math.Min(16, session.Pending.Count);
+                    var batch = new Task[count];
+                    for (int i = 0; i < count; i++)
+                        batch[i] = ReplayOneAsync(session);
+                    try
+                    {
+                        await Task.WhenAll(batch).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        await ReportStreamErrorAsync(ex, token).ConfigureAwait(false);
+                        await Task.Delay(1000, token).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        }
+
+        /// <summary>一条待发消息失败后移至队尾，不阻塞其他主题。</summary>
+        private static async Task ReplayOneAsync(StreamSession session)
+        {
+            if (!session.Pending.TryDequeue(out var file))
+                return;
+            try
+            {
+                StreamRecord item;
+                await using (var input = File.OpenRead(file))
+                    item = await JsonSerializer.DeserializeAsync<StreamRecord>(input, cancellationToken: session.Stop.Token).ConfigureAwait(false);
+                if (item.Id == Guid.Empty || item.Payload == null || string.IsNullOrWhiteSpace(item.Topic))
+                    throw new InvalidDataException("待发记录无效");
+                await AppendStreamAsync(session, item).ConfigureAwait(false);
+                File.Delete(file);
+                session.Slots.Release();
+            }
+            catch
+            {
+                session.Pending.Enqueue(file);
+                throw;
+            }
+        }
+
+
+        /// <summary>消费组从保留的首条消息开始；组已存在时绝不重置消费位置。</summary>
+        private static async Task EnsureGroupAsync(StreamSession session, string key)
+        {
+            try
+            {
+                await session.Db.StreamCreateConsumerGroupAsync(key, session.Group, "0-0", true).ConfigureAwait(false);
+            }
+            catch (RedisServerException ex) when (ex.Message.StartsWith("BUSYGROUP", StringComparison.Ordinal)) { }
+        }
+
+        /// <summary>分批读取新消息，周期性扫描并接管超时未确认记录。断线后继续沿用原组及待确认列表。</summary>
+        private async Task ReadStreamAsync(StreamSession session, string topic, CancellationToken token)
+        {
+            string key = GetStreamKey(topic);
+            RedisValue cursor = "0-0";
+            long scanAt = 0;
+            bool ensureGroup = false;
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    if (!session.Db.Multiplexer.IsConnected)
+                    {
+                        await Task.Delay(200, token).ConfigureAwait(false);
+                        continue;
+                    }
+                    try
+                    {
+                        if (ensureGroup)
+                        {
+                            await EnsureGroupAsync(session, key).ConfigureAwait(false);
+                            ensureGroup = false;
+                        }
+                        if (Environment.TickCount64 >= scanAt)
+                        {
+                            var stale = await session.Db.StreamAutoClaimAsync(key, session.Group, session.Consumer,
+                                session.IdleMs, cursor, 32).ConfigureAwait(false);
+                            cursor = stale.NextStartId;
+                            scanAt = Environment.TickCount64 + (cursor == "0-0" ? Math.Min(1000, session.IdleMs / 2) : 0);
+                            foreach (var entry in stale.ClaimedEntries)
+                                await DeliverStreamAsync(session, topic, key, entry, token).ConfigureAwait(false);
+                        }
+
+                        token.ThrowIfCancellationRequested();
+                        var entries = await session.Db.StreamReadGroupAsync(key, session.Group, session.Consumer, ">", 32).ConfigureAwait(false);
+                        foreach (var entry in entries)
+                            await DeliverStreamAsync(session, topic, key, entry, token).ConfigureAwait(false);
+                        if (entries.Length == 0)
+                            await Task.Delay(30, token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (!token.IsCancellationRequested)
+                    {
+                        ensureGroup = ex is RedisServerException error && error.Message.StartsWith("NOGROUP", StringComparison.Ordinal);
+                        await ReportStreamErrorAsync(ex, token).ConfigureAwait(false);
+                        await Task.Delay(500, token).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (Exception) when (token.IsCancellationRequested) { }
+        }
+
+        /// <summary>同一消费组内一次只允许一个处理器占用消息。已成功处理的重复条目直接确认。</summary>
+        private const string AcquireScript = """
+            local owner = redis.call('GET', KEYS[2])
+            if owner == 'done' then
+                redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+                return 0
+            end
+            if owner then return 0 end
+            redis.call('SET', KEYS[2], ARGV[3], 'PX', ARGV[4])
+            return 1
+            """;
+
+        /// <summary>处理权校验、完成标记和 XACK 在同一脚本内完成。失败时只释放自己的处理权。</summary>
+        private const string ConfirmScript = """
+            local owner = redis.call('GET', KEYS[2])
+            if owner == 'done' then return 1 end
+            if owner ~= ARGV[3] then return 0 end
+            if ARGV[4] == 'retry' then
+                redis.call('DEL', KEYS[2])
+            elseif ARGV[4] == 'renew' then
+                redis.call('PEXPIRE', KEYS[2], ARGV[5])
+            else
+                redis.call('SET', KEYS[2], 'done', 'EX', ARGV[5])
+                redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+            end
+            return 1
+            """;
+
+        /// <summary>只在业务显式确认且回调成功后提交。慢处理自动续期，旧持有者不可撤销新的处理权。</summary>
+        private async Task DeliverStreamAsync(StreamSession session, string topic, string key, StreamEntry entry, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!Guid.TryParseExact(entry["id"], "N", out var id) || entry["data"].IsNull)
+                throw new InvalidDataException("流中存在不符合消息格式的条目");
+
+            RedisKey[] keys = [key, $"{key}:group:{Uri.EscapeDataString(session.Group)}:{id:N}"];
+            string owner = Guid.NewGuid().ToString("N");
+            var acquired = await session.Db.ScriptEvaluateAsync(AcquireScript, keys,
+                [session.Group, entry.Id, owner, session.IdleMs]).ConfigureAwait(false);
+            if ((long)acquired != 1)
+                return;
+
+            token.ThrowIfCancellationRequested();
+            var data = new EventDataResult(true, "收到 Redis Streams 消息", Decode(session.Response, topic, entry["data"]));
+            deliveries[data] = (id, false);
+            bool accepted = false;
+            try
+            {
+                // 用户回调可能同步调用 Off 或 UnConsume，不占用生命周期锁或阻塞退订。
+                Task callback = Task.Run(() => OnDataEventHandlerAsync(this, data), token);
+                try
+                {
+                    while (!callback.IsCompleted)
+                    {
+                        try
+                        {
+                            await callback.WaitAsync(TimeSpan.FromMilliseconds(session.IdleMs / 3), token).ConfigureAwait(false);
+                        }
+                        catch (TimeoutException) when (!callback.IsCompleted)
+                        {
+                            var renewed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
+                                [session.Group, entry.Id, owner, "renew", session.IdleMs]).ConfigureAwait(false);
+                            if ((long)renewed != 1)
+                                return;
+                        }
+                    }
+                    await callback.ConfigureAwait(false);
+                    accepted = data.Status && deliveries[data].Accepted;
+                }
+                finally
+                {
+                    if (!callback.IsCompletedSuccessfully)
+                        _ = callback.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                }
+            }
+            finally
+            {
+                deliveries.TryRemove(data, out _);
+                if (!token.IsCancellationRequested)
+                    await FinishDeliveryAsync(session, keys, entry.Id, owner, accepted, token).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>提交时断线只重试提交，不重新执行回调。超过处理权期限后交由消费组恢复。</summary>
+        private static async Task FinishDeliveryAsync(StreamSession session, RedisKey[] keys, RedisValue entryId,
+            string owner, bool accepted, CancellationToken token)
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    var confirmed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
+                        [session.Group, entryId, owner, accepted ? "ack" : "retry", session.DedupSeconds]).ConfigureAwait(false);
+                    if (accepted && (long)confirmed != 1)
+                        throw new InvalidOperationException("消息处理权已过期");
+                    return;
+                }
+                catch (Exception ex) when (accepted && IsTransient(ex))
+                {
+                    await Task.Delay(200, token).ConfigureAwait(false);
+                }
+            }
+        }
+
+        /// <summary>错误通过 IMq 信息事件传递，不记录载荷、连接字符串或待发文件内容。</summary>
+        private async Task ReportStreamErrorAsync(Exception exception, CancellationToken token)
+        {
+            try
+            {
+                await Task.Run(() => OnInfoEventHandlerAsync(this, new EventInfoResult(false, DescribeFailure(exception))), token)
+                    .WaitAsync(token).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // 外部通知失败不能停止补发或消费循环。
+            }
+        }
+
+        /// <summary>停止本实例消费与补发任务，保留服务器未确认列表和本机待发文件。</summary>
+        private async Task StopStreamsAsync(StreamSession session)
+        {
+            session.Stop.Cancel();
+            try
+            {
+                await Task.WhenAll(readers.Values.Select(x => x.Worker).Append(replay)).ConfigureAwait(false);
+            }
+            finally
+            {
+                foreach (var reader in readers.Values)
+                    reader.Stop.Dispose();
+                readers.Clear();
+                replay = Task.CompletedTask;
+                session.Stop.Dispose();
+            }
+        }
+
+        /// <summary>复用 SNET 三种消息响应格式，二进制载荷不经过字符编码转换。</summary>
+        private static object Decode(ResponseType response, string topic, RedisValue value) => response switch
+        {
+            ResponseType.Bytes => (byte[]?)value ?? Array.Empty<byte>(),
+            ResponseType.Content => value.ToString(),
+            ResponseType.ContentWithTopic => new ResponseModel(topic, value.ToString()),
+            _ => throw new InvalidOperationException("不支持的响应类型")
+        };
+
+        #endregion Redis Streams 可靠传输
+
+
         #region IMq 消息传输
 
         /// <inheritdoc/>
@@ -1894,33 +2334,56 @@ namespace Snet.Redis
 
         /// <inheritdoc/>
         /// <remarks>
-        /// 成功时 ResultData 为 Redis 返回的订阅者数量（long）。零表示当前没有订阅者。
-        /// 发布不持久化，返回值不代表消费端已完成业务处理。
+        /// Pub/Sub 返回 Redis 报告的订阅者数量（long）。Streams 返回消息 ID（Guid），成功表示
+        /// Redis 已确认写入或本机已持久化待发记录。两种模式均不代表下游业务已经完成。
         /// </remarks>
-        public override async Task<OperateResult> ProduceAsync(string topic, byte[] content, CancellationToken token = default)
+        public override Task<OperateResult> ProduceAsync(string topic, byte[] content, CancellationToken token = default)
+            => PublishCoreAsync(topic, content, null, token);
+
+        /// <summary>以稳定业务消息 ID 可靠发布。调用方重试必须沿用原 ID 及相同消息内容。</summary>
+        /// <param name="topic">逻辑主题。</param>
+        /// <param name="messageId">非空业务标识，同一主题内在去重窗口内有效。</param>
+        /// <param name="content">消息原始字节。</param>
+        /// <param name="token">提交前可取消。提交结果不明确时保留原 ID 补发。</param>
+        /// <returns>仅 Streams 模式可用，成功时 ResultData 为 messageId。</returns>
+        public Task<OperateResult> ProduceStreamAsync(string topic, Guid messageId, byte[] content, CancellationToken token = default)
+            => PublishCoreAsync(topic, content, messageId, token);
+
+        /// <summary>按连接建立时的模式分发。只有 Streams 允许已建立的会话在临时离线时接受发布。</summary>
+        private async Task<OperateResult> PublishCoreAsync(string topic, byte[] content, Guid? messageId,
+            CancellationToken token, [System.Runtime.CompilerServices.CallerMemberName] string method = "")
         {
-            await BegOperateAsync(token).ConfigureAwait(false);
+            await BegOperateAsync(token, method).ConfigureAwait(false);
             try
             {
                 token.ThrowIfCancellationRequested();
                 var client = conn;
-                if (!(await GetStatusAsync(token).ConfigureAwait(false)).GetDetails(out string? message) || client == null)
-                    return await EndOperateAsync(false, message, token: token).ConfigureAwait(false);
-                if (string.IsNullOrWhiteSpace(topic) || content == null)
-                    return await EndOperateAsync(false, "主题无效或消息为 null", token: token).ConfigureAwait(false);
+                bool online = (await GetStatusAsync(token).ConfigureAwait(false)).GetDetails(out string? message);
+                using var operation = BeginOperation(requireConnected: false);
+                if (client == null || operation.Database?.Multiplexer != client)
+                    return await EndOperateAsync(false, message, token: token, methodName: method).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(topic) || content == null || messageId == Guid.Empty)
+                    return await EndOperateAsync(false, "主题、消息或消息 ID 无效", token: token, methodName: method).ConfigureAwait(false);
 
-                // 不使用 FireAndForget。命令发出后等待实际结果，避免取消引发重复投递。
-                using var operation = BeginOperation();
-                if (operation.Database?.Multiplexer != client)
-                    return await EndOperateAsync(false, "连接已变化", token: token).ConfigureAwait(false);
+                if (operation.Session is { } session)
+                {
+                    Guid id = messageId ?? Guid.NewGuid();
+                    bool sent = await SendStreamAsync(session, new(topic, id, content), token).ConfigureAwait(false);
+                    return await EndOperateAsync(true, sent ? "Redis 已确认" : "本机已持久化，等待补发", id,
+                        token: token, methodName: method).ConfigureAwait(false);
+                }
+                if (!online || messageId.HasValue)
+                    return await EndOperateAsync(false, online ? "当前未启用 Streams" : message, token: token, methodName: method).ConfigureAwait(false);
+
                 long count = await client.GetSubscriber().PublishAsync(RedisChannel.Literal(topic), content).ConfigureAwait(false);
-                return await EndOperateAsync(true, resultData: count, token: token).ConfigureAwait(false);
+                return await EndOperateAsync(true, resultData: count, token: token, methodName: method).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                return await EndOperateAsync(false, DescribeFailure(ex), token: token).ConfigureAwait(false);
+                return await EndOperateAsync(false, DescribeFailure(ex), token: token, methodName: method).ConfigureAwait(false);
             }
         }
+
 
         /// <inheritdoc/>
         /// <remarks>
@@ -1943,6 +2406,16 @@ namespace Snet.Redis
                 {
                     if (client != conn || disposed || !client.IsConnected)
                         return await EndOperateAsync(false, "连接已变化", token: token).ConfigureAwait(false);
+                    if (streams is { } session)
+                    {
+                        if (readers.ContainsKey(topic))
+                            return await EndOperateAsync(false, "此主题已订阅", token: token).ConfigureAwait(false);
+                        await EnsureGroupAsync(session, GetStreamKey(topic)).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        var stop = CancellationTokenSource.CreateLinkedTokenSource(session.Stop.Token);
+                        readers.Add(topic, (stop, Task.Run(() => ReadStreamAsync(session, topic, stop.Token))));
+                        return await EndOperateAsync(true, token: token).ConfigureAwait(false);
+                    }
                     if (subscriptions.ContainsKey(topic))
                         return await EndOperateAsync(false, "此主题已订阅", token: token).ConfigureAwait(false);
 
@@ -2004,7 +2477,8 @@ namespace Snet.Redis
             try
             {
                 var client = conn;
-                if (!(await GetStatusAsync(token).ConfigureAwait(false)).GetDetails(out string? message) || client == null)
+                bool online = (await GetStatusAsync(token).ConfigureAwait(false)).GetDetails(out string? message);
+                if (client == null)
                     return await EndOperateAsync(false, message, token: token).ConfigureAwait(false);
                 if (string.IsNullOrWhiteSpace(topic))
                     return await EndOperateAsync(false, "主题不能为空", token: token).ConfigureAwait(false);
@@ -2012,8 +2486,19 @@ namespace Snet.Redis
                 await lifecycle.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
-                    if (client != conn || disposed || !client.IsConnected)
+                    if (client != conn || disposed || (!streams.HasValue && (!online || !client.IsConnected)))
                         return await EndOperateAsync(false, "连接已变化", token: token).ConfigureAwait(false);
+                    if (streams.HasValue)
+                    {
+                        if (!readers.Remove(topic, out var reader))
+                            return await EndOperateAsync(false, "此主题不存在", token: token).ConfigureAwait(false);
+                        using (reader.Stop)
+                        {
+                            reader.Stop.Cancel();
+                            await reader.Worker.ConfigureAwait(false);
+                        }
+                        return await EndOperateAsync(true, token: token).ConfigureAwait(false);
+                    }
                     if (!subscriptions.TryGetValue(topic, out var queue))
                         return await EndOperateAsync(false, "此主题不存在", token: token).ConfigureAwait(false);
 
@@ -2056,13 +2541,7 @@ namespace Snet.Redis
 
             try
             {
-                object data = basics.ResponseType switch
-                {
-                    ResponseType.Bytes => (byte[]?)value ?? Array.Empty<byte>(),
-                    ResponseType.Content => value.ToString(),
-                    ResponseType.ContentWithTopic => new ResponseModel(topic, value.ToString()),
-                    _ => throw new InvalidOperationException("不支持的响应类型")
-                };
+                object data = Decode(basics.ResponseType, topic, value);
                 await OnDataEventHandlerAsync(this, new EventDataResult(true, "收到 Redis 消息", data)).ConfigureAwait(false);
             }
             catch (Exception ex)

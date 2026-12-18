@@ -12,6 +12,20 @@ namespace Snet.Redis
     /// </summary>
     public class RedisData
     {
+        /// <summary>IMq 传输方式。原生 Publish 和 Subscribe 始终使用 Pub/Sub。</summary>
+        [JsonConverter(typeof(JsonStringEnumConverter))]
+        public enum RedisTransportMode
+        {
+            /// <summary>实时广播，不保留离线消息。</summary>
+            [Description("实时发布订阅")]
+            PubSub,
+
+            /// <summary>持久化消息、消费组显式确认和断线补发，要求 Redis 6.2 或更高版本。</summary>
+            [Description("Streams 可靠传输")]
+            Streams
+        }
+
+
         /// <summary>
         /// 基础数据
         /// </summary>
@@ -50,6 +64,41 @@ namespace Snet.Redis
             [JsonConverter(typeof(JsonStringEnumConverter))]
             [Display(true, true, true, ParamModel.dataCate.select)]
             public ResponseType ResponseType { get; set; } = ResponseType.Content;
+
+            /// <summary>默认保留原有实时模式。传输参数变更须关闭并重新打开实例。</summary>
+            [Category("消息传输")]
+            [Description("IMq 传输方式")]
+            [Display(true, true, true, ParamModel.dataCate.select)]
+            public RedisTransportMode TransportMode { get; set; } = RedisTransportMode.PubSub;
+
+            /// <summary>同组实例分摊消息，不同组独立接收。首次建组从最早保留的消息开始。</summary>
+            [Description("Streams 消费组")]
+            [Display(true, true, true, ParamModel.dataCate.text)]
+            public string StreamGroup { get; set; } = "snet";
+
+            /// <summary>未确认消息允许接管前的空闲时间（毫秒），至少 1000。应大于正常批次处理时间。</summary>
+            [Description("待确认消息接管间隔（毫秒）")]
+            [Display(true, true, true, ParamModel.dataCate.unmber)]
+            public int StreamClaimIdleMs { get; set; } = 60000;
+
+            /// <summary>按主题和消息 ID 去重的有效秒数。应覆盖最长离线和重试时间，不控制流数据保留周期。</summary>
+            [Description("Streams 去重窗口（秒）")]
+            [Display(true, true, true, ParamModel.dataCate.unmber)]
+            public int StreamDedupSeconds { get; set; } = 86400;
+
+            /// <summary>
+            /// 本机待发消息根目录，留空使用当前用户本地应用数据目录。文件含原始业务数据，请限制访问权限。
+            /// 每个实例需固定且唯一的 SN，重启沿用同一 SN、端点和数据库以恢复补发。
+            /// </summary>
+            [Description("Streams 待发目录")]
+            [Display(true, true, true, ParamModel.dataCate.text)]
+            public string StreamOutboxDirectory { get; set; } = string.Empty;
+
+            /// <summary>本机待发消息数量上限。容量不足时发布返回失败，不覆盖原消息。</summary>
+            [Description("本机待发容量（条）")]
+            [Display(true, true, true, ParamModel.dataCate.unmber)]
+            public int StreamOutboxCapacity { get; set; } = 10000;
+
         }
     }
 }
