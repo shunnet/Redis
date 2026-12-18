@@ -156,8 +156,9 @@ namespace Snet.Redis
 
                     if (!Enum.IsDefined(basics.TransportMode) || (basics.TransportMode == RedisTransportMode.Streams &&
                         (string.IsNullOrWhiteSpace(basics.StreamGroup) || basics.StreamClaimIdleMs < 1000 ||
-                         basics.StreamDedupSeconds < 1 || basics.StreamOutboxCapacity < 1)))
-                        return await EndOperateAsync(false, "Streams 消费组、接管间隔、去重窗口或待发容量无效", token: token).ConfigureAwait(false);
+                         basics.StreamDedupSeconds < 1 || basics.StreamOutboxCapacity < 1 ||
+                         basics.StreamMaxLength < 0 || basics.StreamRetentionSeconds < 0 || basics.StreamCleanupIntervalSeconds < 1)))
+                        return await EndOperateAsync(false, "Streams 消费组、接管间隔、去重窗口、待发容量或保留策略无效", token: token).ConfigureAwait(false);
 
                     token.ThrowIfCancellationRequested();
                     // SDK 不支持连接取消，等连接返回后再检查，避免遗留无人持有的连接。
@@ -1905,6 +1906,7 @@ namespace Snet.Redis
         /// <summary>一次打开期间的不可变路由配置及专属资源，避免热更新或重开导致消息跨库。</summary>
         private readonly record struct StreamSession(
             IDatabase Db, string Group, string Consumer, int IdleMs, int DedupSeconds, ResponseType Response,
+            int MaxLength, int RetentionSeconds, int CleanupSeconds,
             FileStream Lease, ConcurrentQueue<string> Pending, SemaphoreSlim Slots, CancellationTokenSource Stop);
 
         /// <summary>与当前连接一起在 operationLock 保护下发布和摘除。</summary>
@@ -1961,7 +1963,8 @@ namespace Snet.Redis
                 if (files.Length > options.StreamOutboxCapacity)
                     throw new InvalidOperationException("待发消息数量超过当前容量");
                 return new StreamSession(db, options.StreamGroup, options.SN, options.StreamClaimIdleMs,
-                    options.StreamDedupSeconds, options.ResponseType, lease, new(files),
+                    options.StreamDedupSeconds, options.ResponseType, options.StreamMaxLength,
+                    options.StreamRetentionSeconds, options.StreamCleanupIntervalSeconds, lease, new(files),
                     new(options.StreamOutboxCapacity - files.Length, options.StreamOutboxCapacity), new());
             }
             catch
@@ -2113,12 +2116,91 @@ namespace Snet.Redis
             catch (RedisServerException ex) when (ex.Message.StartsWith("BUSYGROUP", StringComparison.Ordinal)) { }
         }
 
+        /// <summary>
+        /// 在 Redis 内原子核对所有现存消费组并精确裁剪。只删除各组均已投递且不在任何待确认列表中的连续前缀。
+        /// 用十进制字符串逐段比较流 ID，避免 Lua 浮点数舍入导致同毫秒大序号误删。每次最多检查 64 条。
+        /// </summary>
+        private const string TrimStreamScript = """
+            redis.replicate_commands()
+            local key = KEYS[1]
+            local maxLength = tonumber(ARGV[1])
+            local lifetime = tonumber(ARGV[2])
+            local length = redis.call('XLEN', key)
+            local excess = maxLength > 0 and length - maxLength or 0
+            if length == 0 or (excess <= 0 and lifetime == 0) then return 0 end
+
+            local function before(a, b)
+                local x, y = string.match(a, '^(%d+)%-(%d+)$')
+                local u, v = string.match(b, '^(%d+)%-(%d+)$')
+                if #x ~= #u then return #x < #u end
+                if x ~= u then return x < u end
+                if #y ~= #v then return #y < #v end
+                return y < v
+            end
+
+            local delivered, pending
+            for _, group in ipairs(redis.call('XINFO', 'GROUPS', key)) do
+                local name, last
+                for i = 1, #group, 2 do
+                    if group[i] == 'name' then name = group[i+1] end
+                    if group[i] == 'last-delivered-id' then last = group[i+1] end
+                end
+                if not name or not last or last == '0-0' then return 0 end
+                if not delivered or before(last, delivered) then delivered = last end
+                local first = redis.call('XPENDING', key, name, '-', '+', 1)[1]
+                if first and (not pending or before(first[1], pending)) then pending = first[1] end
+            end
+            if not delivered then return 0 end
+
+            local cutoff = 0
+            if lifetime > 0 then
+                local now = redis.call('TIME')
+                cutoff = (tonumber(now[1]) - lifetime) * 1000 + math.floor(tonumber(now[2]) / 1000)
+            end
+            -- 排他上界使未确认、未到期的消息不会在每次轮询时重复载入脚本。
+            local stop = pending
+            if excess <= 0 then
+                if cutoff <= 0 then return 0 end
+                local expiry = string.format('%.0f-0', cutoff)
+                if not stop or before(expiry, stop) then stop = expiry end
+            end
+            local upper = delivered
+            if stop and not before(delivered, stop) then upper = '(' .. stop end
+            local count = 0
+            local limit = lifetime > 0 and 64 or math.min(excess, 64)
+            for _, entry in ipairs(redis.call('XRANGE', key, '-', upper, 'COUNT', limit)) do
+                if count >= excess and tonumber(string.match(entry[1], '^%d+')) >= cutoff then break end
+                count = count + 1
+            end
+            if count == 0 then return 0 end
+            return redis.call('XTRIM', key, 'MAXLEN', '=', length - count)
+            """;
+
+        /// <summary>在现有消费任务中调度清理。满批时加快追赶，清理异常单独报告，不中断正常收取和确认。</summary>
+        private async Task<long> TrimStreamAsync(StreamSession session, string key, CancellationToken token)
+        {
+            long delay = session.CleanupSeconds * 1000L;
+            try
+            {
+                var removed = await session.Db.ScriptEvaluateAsync(TrimStreamScript, [key],
+                    [session.MaxLength, session.RetentionSeconds]).ConfigureAwait(false);
+                if ((long)removed == 64)
+                    delay = 10;
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                await ReportStreamErrorAsync(ex, token).ConfigureAwait(false);
+            }
+            return Environment.TickCount64 + delay;
+        }
+
         /// <summary>分批读取新消息，周期性扫描并接管超时未确认记录。断线后继续沿用原组及待确认列表。</summary>
         private async Task ReadStreamAsync(StreamSession session, string topic, CancellationToken token)
         {
             string key = GetStreamKey(topic);
             RedisValue cursor = "0-0";
             long scanAt = 0;
+            long trimAt = session.MaxLength > 0 || session.RetentionSeconds > 0 ? 0 : long.MaxValue;
             bool ensureGroup = false;
             try
             {
@@ -2136,6 +2218,8 @@ namespace Snet.Redis
                             await EnsureGroupAsync(session, key).ConfigureAwait(false);
                             ensureGroup = false;
                         }
+                        if (Environment.TickCount64 >= trimAt)
+                            trimAt = await TrimStreamAsync(session, key, token).ConfigureAwait(false);
                         if (Environment.TickCount64 >= scanAt)
                         {
                             var stale = await session.Db.StreamAutoClaimAsync(key, session.Group, session.Consumer,

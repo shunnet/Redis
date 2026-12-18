@@ -86,6 +86,24 @@ namespace Snet.Redis
             [Display(true, true, true, ParamModel.dataCate.unmber)]
             public int StreamDedupSeconds { get; set; } = 86400;
 
+            /// <summary>每个主题的目标保留条数，0 表示不限。仅裁剪所有现存消费组均已确认的连续前缀，积压时可超限。</summary>
+            [Description("Streams 保留条数（0 不限）")]
+            [Display(true, true, true, ParamModel.dataCate.unmber)]
+            public int StreamMaxLength { get; set; }
+
+            /// <summary>按 Redis 流 ID 计算的保留秒数，0 表示不限。超过时长或条数任一条件即尝试安全清理。</summary>
+            [Description("Streams 保留时长（秒，0 不限）")]
+            [Display(true, true, true, ParamModel.dataCate.unmber)]
+            public int StreamRetentionSeconds { get; set; }
+
+            /// <summary>
+            /// 已订阅主题的清理周期（秒），至少 1。两项保留限制均为 0 时不执行清理。
+            /// 同一流的各实例应采用一致策略。需要完整历史的消费组必须在开启清理前创建。
+            /// </summary>
+            [Description("Streams 清理间隔（秒）")]
+            [Display(true, true, true, ParamModel.dataCate.unmber)]
+            public int StreamCleanupIntervalSeconds { get; set; } = 60;
+
             /// <summary>
             /// 本机待发消息根目录，留空使用当前用户本地应用数据目录。文件含原始业务数据，请限制访问权限。
             /// 每个实例需固定且唯一的 SN，重启沿用同一 SN、端点和数据库以恢复补发。
