@@ -2140,14 +2140,16 @@ namespace Snet.Redis
 
             local delivered, pending
             for _, group in ipairs(redis.call('XINFO', 'GROUPS', key)) do
-                local name, last
+                local name, last, total
                 for i = 1, #group, 2 do
+                    if group[i] == 'pending' then total = group[i+1] end
                     if group[i] == 'name' then name = group[i+1] end
                     if group[i] == 'last-delivered-id' then last = group[i+1] end
                 end
-                if not name or not last or last == '0-0' then return 0 end
+                if not name or not last or not total or last == '0-0' then return 0 end
                 if not delivered or before(last, delivered) then delivered = last end
                 local first = redis.call('XPENDING', key, name, '-', '+', 1)[1]
+                if total > 0 and not first then return 0 end
                 if first and (not pending or before(first[1], pending)) then pending = first[1] end
             end
             if not delivered then return 0 end
@@ -2248,30 +2250,50 @@ namespace Snet.Redis
             catch (Exception) when (token.IsCancellationRequested) { }
         }
 
-        /// <summary>同一消费组内一次只允许一个处理器占用消息。已成功处理的重复条目直接确认。</summary>
+        /// <summary>
+        /// 完成标记绑定消费组、业务 ID 和原始载荷，避免长时间积压后同一 ID 的新内容被旧确认吞掉。
+        /// 组名放在固定长度 ID 和载荷摘要之前，使用二进制摘要缩短常驻键，主题前缀保留原哈希槽。
+        /// </summary>
+        private static RedisKey GetCompletionKey(string key, string group, Guid id, RedisValue payload)
+        {
+            byte[] digest = SHA256.HashData((byte[])payload!);
+            byte[] identity = [.. Encoding.UTF8.GetBytes(group), .. id.ToByteArray(), .. digest];
+            byte[] result = [.. Encoding.UTF8.GetBytes(key + ":ack:"), .. SHA256.HashData(identity)];
+            return result;
+        }
+
+        /// <summary>核实条目仍待确认，防止旧批次重复投递。旧版 done 缺少内容凭据，升级后宁可重投也不直接确认。</summary>
         private const string AcquireScript = """
-            local owner = redis.call('GET', KEYS[2])
-            if owner == 'done' then
+            if not redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)[1] then return 0 end
+            if redis.call('GET', KEYS[3]) == '1' then
                 redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
                 return 0
             end
-            if owner then return 0 end
+            local owner = redis.call('GET', KEYS[2])
+            if owner and owner ~= 'done' then return 0 end
             redis.call('SET', KEYS[2], ARGV[3], 'PX', ARGV[4])
             return 1
             """;
 
-        /// <summary>处理权校验、完成标记和 XACK 在同一脚本内完成。失败时只释放自己的处理权。</summary>
+        /// <summary>只有持有本轮租约才能提交。核实待确认记录后写入限时标记并确认，断线重试不刷新完成标记的过期时间。</summary>
         private const string ConfirmScript = """
             local owner = redis.call('GET', KEYS[2])
-            if owner == 'done' then return 1 end
-            if owner ~= ARGV[3] then return 0 end
+            if owner ~= ARGV[3] then
+                if ARGV[4] == 'ack' and redis.call('GET', KEYS[3]) == '1' then return 1 end
+                return 0
+            end
             if ARGV[4] == 'retry' then
                 redis.call('DEL', KEYS[2])
             elseif ARGV[4] == 'renew' then
                 redis.call('PEXPIRE', KEYS[2], ARGV[5])
             else
-                redis.call('SET', KEYS[2], 'done', 'EX', ARGV[5])
+                if not redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)[1] then
+                    redis.call('DEL', KEYS[2])
+                    return 0
+                end
+                redis.call('SET', KEYS[3], '1', 'EX', ARGV[5])
                 redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
+                redis.call('DEL', KEYS[2])
             end
             return 1
             """;
@@ -2283,7 +2305,8 @@ namespace Snet.Redis
             if (!Guid.TryParseExact(entry["id"], "N", out var id) || entry["data"].IsNull)
                 throw new InvalidDataException("流中存在不符合消息格式的条目");
 
-            RedisKey[] keys = [key, $"{key}:group:{Uri.EscapeDataString(session.Group)}:{id:N}"];
+            RedisKey[] keys = [key, $"{key}:group:{Uri.EscapeDataString(session.Group)}:{id:N}",
+                GetCompletionKey(key, session.Group, id, entry["data"])];
             string owner = Guid.NewGuid().ToString("N");
             var acquired = await session.Db.ScriptEvaluateAsync(AcquireScript, keys,
                 [session.Group, entry.Id, owner, session.IdleMs]).ConfigureAwait(false);
