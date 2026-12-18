@@ -308,6 +308,7 @@ namespace Snet.Redis
                 return await EndOperateAsync(false, ex.Message, exception: ex, token: token);
             }
         }
+
         /// <inheritdoc/>
         public async Task<OperateResult> GetBaseObjectAsync(CancellationToken token = default)
         {
