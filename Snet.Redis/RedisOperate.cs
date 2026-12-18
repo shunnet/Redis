@@ -1974,15 +1974,106 @@ namespace Snet.Redis
             }
         }
 
-        /// <summary>一次脚本完成去重判断和追加。相同 ID 重试不再追加，不同内容误用同一 ID 时拒绝覆盖。</summary>
-        private const string AppendScript = """
-            local previous = redis.call('GET', KEYS[2])
+        /// <summary>
+        /// 同一主题固定使用 256 个分片。按完整业务 ID 的摘要分散顺序 ID，分片号只负责路由，不参与去重判定。
+        /// 保留主题的 Redis 哈希标签，确保 Lua 涉及的键在同一槽。分片规则属于存储格式，不随配置改变。
+        /// </summary>
+        private static RedisKey GetDedupKey(string key, Guid id)
+        {
+            Span<byte> bytes = stackalloc byte[16];
+            Span<byte> digest = stackalloc byte[32];
+            id.TryWriteBytes(bytes);
+            SHA256.HashData(bytes, digest);
+            return $"{key}:dedup:v1:{digest[0]:X2}";
+        }
+
+        /// <summary>
+        /// 按 Redis 服务器毫秒时间判断逻辑过期。固定 16 字节业务 ID 对应发送期限（6 字节大端）及原始载荷摘要（32 字节）。
+        /// 可附加首组的独立确认期限（6 字节）和组名。两个期限独立比较，不因合并存储延长或缩短窗口。
+        /// </summary>
+        private const string DedupReadScript = """
+            redis.replicate_commands()
+            local bucket = KEYS[#KEYS]
+            local clock = redis.call('TIME')
+            local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+            local function live(value, offset)
+                return value and #value >= offset + 5 and struct.unpack('>I6', value, offset) > now
+            end
+
+            """;
+
+        /// <summary>
+        /// 小组名与发送记录合并后不超过 64 字节。其他组或发送记录缺失时，按 ID、载荷摘要及组名单独存储。
+        /// 长组名复用旧键的完整摘要，字段长度分别为 16、32 或至少 49 字节。兼容升级前尚在有效期内的完成键。
+        /// </summary>
+        private const string CompletionScript = """
+            local group, id, digest = ARGV[1], ARGV[#ARGV-1], ARGV[#ARGV]
+            local function separate()
+                if #group > 20 then return string.sub(KEYS[3], -32) end
+                return id .. digest .. group
+            end
+            local function matches(value)
+                return value and string.sub(value, 7, 38) == digest
+            end
+            local function completed()
+                local value = redis.call('HGET', bucket, id)
+                if matches(value) and live(value, 39) and string.sub(value, 45) == group then return true end
+                return live(redis.call('HGET', bucket, separate()), 1) or redis.call('GET', KEYS[3]) == '1'
+            end
+
+            """;
+
+        /// <summary>
+        /// 分片在最后一条记录到期后整体过期。活跃分片每 32 次写入推进一次扫描，最多回收 128 个过期字段。
+        /// 只回收所有期限均已结束的字段。游标和计数字段仅 1 字节，与业务字段隔离。
+        /// </summary>
+        private const string DedupWriteScript = DedupReadScript + """
+            local function remember(field, value, expires)
+                local counter = tonumber(redis.call('HGET', bucket, 'n') or '0') + 1
+                if counter >= 32 then
+                    local cursor = redis.call('HGET', bucket, 'c') or '0'
+                    local page = redis.call('HSCAN', bucket, cursor, 'COUNT', 128)
+                    local expired = {}
+                    for i = 1, #page[2], 2 do
+                        local name, old = page[2][i], page[2][i+1]
+                        if #name > 1 and not live(old, 1) and not live(old, 39) then
+                            expired[#expired+1] = name
+                            if #expired == 128 then break end
+                        end
+                    end
+                    redis.call('HSET', bucket, 'c', page[1])
+                    if #expired > 0 then redis.call('HDEL', bucket, unpack(expired)) end
+                    counter = 0
+                end
+                local previous = redis.call('PTTL', bucket)
+                if previous == -2 then redis.call('HSET', bucket, 'n', 0) end
+                if previous < expires - now then redis.call('PEXPIREAT', bucket, expires) end
+                redis.call('HSET', bucket, field, value, 'n', counter)
+            end
+
+            """;
+
+        /// <summary>先核对新旧发送记录。复用 ID 时迁移仍有效的旧确认，追加失败仅撤销本次发送预留。</summary>
+        private const string AppendScript = DedupWriteScript + """
+            local id = ARGV[5]
+            local record = redis.call('HGET', bucket, id)
+            local previous = live(record, 1) and string.sub(record, 7, 38) or redis.call('GET', KEYS[2])
             if previous then
                 if previous ~= ARGV[3] then return -1 end
                 return 0
             end
-            redis.call('XADD', KEYS[1], '*', 'id', ARGV[1], 'data', ARGV[2])
-            redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[4])
+            if live(record, 39) then
+                local old = id .. string.sub(record, 7, 38) .. string.sub(record, 45)
+                redis.call('HSET', bucket, old, string.sub(record, 39, 44))
+            end
+            redis.call('HDEL', bucket, id)
+            local expires = now + tonumber(ARGV[4]) * 1000
+            remember(id, struct.pack('>I6', expires) .. ARGV[3], expires)
+            local added = redis.pcall('XADD', KEYS[1], '*', 'id', ARGV[1], 'data', ARGV[2])
+            if type(added) == 'table' and added.err then
+                redis.call('HDEL', bucket, id)
+                return added
+            end
             return 1
             """;
 
@@ -1991,8 +2082,9 @@ namespace Snet.Redis
         {
             string key = GetStreamKey(item.Topic);
             string id = item.Id.ToString("N");
-            var result = await session.Db.ScriptEvaluateAsync(AppendScript, [key, $"{key}:sent:{id}"],
-                [id, item.Payload, SHA256.HashData(item.Payload), session.DedupSeconds]).ConfigureAwait(false);
+            var result = await session.Db.ScriptEvaluateAsync(AppendScript,
+                [key, $"{key}:sent:{id}", GetDedupKey(key, item.Id)],
+                [id, item.Payload, SHA256.HashData(item.Payload), session.DedupSeconds, item.Id.ToByteArray()]).ConfigureAwait(false);
             if ((long)result < 0)
                 throw new InvalidDataException("消息 ID 已用于其他内容");
         }
@@ -2252,20 +2344,18 @@ namespace Snet.Redis
 
         /// <summary>
         /// 完成标记绑定消费组、业务 ID 和原始载荷，避免长时间积压后同一 ID 的新内容被旧确认吞掉。
-        /// 组名放在固定长度 ID 和载荷摘要之前，使用二进制摘要缩短常驻键，主题前缀保留原哈希槽。
+        /// 组名放在固定长度 ID 和载荷摘要之前，摘要字节与旧版完成键后缀保持一致。
         /// </summary>
-        private static RedisKey GetCompletionKey(string key, string group, Guid id, RedisValue payload)
+        private static byte[] GetLegacyCompletionKey(string key, string group, byte[] id, byte[] digest)
         {
-            byte[] digest = SHA256.HashData((byte[])payload!);
-            byte[] identity = [.. Encoding.UTF8.GetBytes(group), .. id.ToByteArray(), .. digest];
-            byte[] result = [.. Encoding.UTF8.GetBytes(key + ":ack:"), .. SHA256.HashData(identity)];
-            return result;
+            byte[] identity = [.. Encoding.UTF8.GetBytes(group), .. id, .. digest];
+            return [.. Encoding.UTF8.GetBytes(key + ":ack:"), .. SHA256.HashData(identity)];
         }
 
         /// <summary>核实条目仍待确认，防止旧批次重复投递。旧版 done 缺少内容凭据，升级后宁可重投也不直接确认。</summary>
-        private const string AcquireScript = """
+        private const string AcquireScript = DedupReadScript + CompletionScript + """
             if not redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)[1] then return 0 end
-            if redis.call('GET', KEYS[3]) == '1' then
+            if completed() then
                 redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
                 return 0
             end
@@ -2276,10 +2366,10 @@ namespace Snet.Redis
             """;
 
         /// <summary>只有持有本轮租约才能提交。核实待确认记录后写入限时标记并确认，断线重试不刷新完成标记的过期时间。</summary>
-        private const string ConfirmScript = """
+        private const string ConfirmScript = DedupWriteScript + CompletionScript + """
             local owner = redis.call('GET', KEYS[2])
             if owner ~= ARGV[3] then
-                if ARGV[4] == 'ack' and redis.call('GET', KEYS[3]) == '1' then return 1 end
+                if ARGV[4] == 'ack' and completed() then return 1 end
                 return 0
             end
             if ARGV[4] == 'retry' then
@@ -2291,7 +2381,14 @@ namespace Snet.Redis
                     redis.call('DEL', KEYS[2])
                     return 0
                 end
-                redis.call('SET', KEYS[3], '1', 'EX', ARGV[5])
+                local expires = now + tonumber(ARGV[5]) * 1000
+                local stamp = struct.pack('>I6', expires)
+                local record = redis.call('HGET', bucket, id)
+                if #group <= 20 and matches(record) and live(record, 1) and not live(record, 39) then
+                    remember(id, string.sub(record, 1, 38) .. stamp .. group, expires)
+                else
+                    remember(separate(), stamp, expires)
+                end
                 redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
                 redis.call('DEL', KEYS[2])
             end
@@ -2305,11 +2402,15 @@ namespace Snet.Redis
             if (!Guid.TryParseExact(entry["id"], "N", out var id) || entry["data"].IsNull)
                 throw new InvalidDataException("流中存在不符合消息格式的条目");
 
+            byte[] field = id.ToByteArray();
+            byte[] digest = SHA256.HashData((byte[])entry["data"]!);
+            // 兼容上一版尚未过期的确认键，租约仍独立使用毫秒过期以支持断线接管。
+            byte[] legacy = GetLegacyCompletionKey(key, session.Group, field, digest);
             RedisKey[] keys = [key, $"{key}:group:{Uri.EscapeDataString(session.Group)}:{id:N}",
-                GetCompletionKey(key, session.Group, id, entry["data"])];
+                legacy, GetDedupKey(key, id)];
             string owner = Guid.NewGuid().ToString("N");
             var acquired = await session.Db.ScriptEvaluateAsync(AcquireScript, keys,
-                [session.Group, entry.Id, owner, session.IdleMs]).ConfigureAwait(false);
+                [session.Group, entry.Id, owner, session.IdleMs, field, digest]).ConfigureAwait(false);
             if ((long)acquired != 1)
                 return;
 
@@ -2332,7 +2433,7 @@ namespace Snet.Redis
                         catch (TimeoutException) when (!callback.IsCompleted)
                         {
                             var renewed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
-                                [session.Group, entry.Id, owner, "renew", session.IdleMs]).ConfigureAwait(false);
+                                [session.Group, entry.Id, owner, "renew", session.IdleMs, field, digest]).ConfigureAwait(false);
                             if ((long)renewed != 1)
                                 return;
                         }
@@ -2351,20 +2452,20 @@ namespace Snet.Redis
             {
                 deliveries.TryRemove(data, out _);
                 if (!token.IsCancellationRequested)
-                    await FinishDeliveryAsync(session, keys, entry.Id, owner, accepted, token).ConfigureAwait(false);
+                    await FinishDeliveryAsync(session, keys, entry.Id, owner, field, digest, accepted, token).ConfigureAwait(false);
             }
         }
 
         /// <summary>提交时断线只重试提交，不重新执行回调。超过处理权期限后交由消费组恢复。</summary>
         private static async Task FinishDeliveryAsync(StreamSession session, RedisKey[] keys, RedisValue entryId,
-            string owner, bool accepted, CancellationToken token)
+            string owner, byte[] field, byte[] digest, bool accepted, CancellationToken token)
         {
             while (!token.IsCancellationRequested)
             {
                 try
                 {
                     var confirmed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
-                        [session.Group, entryId, owner, accepted ? "ack" : "retry", session.DedupSeconds]).ConfigureAwait(false);
+                        [session.Group, entryId, owner, accepted ? "ack" : "retry", session.DedupSeconds, field, digest]).ConfigureAwait(false);
                     if (accepted && (long)confirmed != 1)
                         throw new InvalidOperationException("消息处理权已过期");
                     return;
