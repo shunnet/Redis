@@ -5,6 +5,7 @@ using Snet.Model.@interface;
 using Snet.Utility;
 using StackExchange.Redis;
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -61,7 +62,57 @@ namespace Snet.Redis
         /// <summary>
         /// 数据库
         /// </summary>
-        private IDatabase? db;
+        private IDatabase? database;
+
+        /// <summary>仅保护连接快照和在途计数，不在锁内执行网络请求或用户回调。</summary>
+        private readonly Lock operationLock = new();
+
+        /// <summary>已经取得数据库或发布连接且尚未结束的操作数。</summary>
+        private int activeOperations;
+
+        /// <summary>仅在关闭时按需创建，最后一个操作退出后唤醒关闭流程。</summary>
+        private TaskCompletionSource? drained;
+
+        /// <summary>固定一次调用使用的数据库及其连接。值类型配合 using，避免逐次分配和异常路径漏计数。</summary>
+        private readonly struct OperationScope(RedisOperate owner, IDatabase database) : IDisposable
+        {
+            /// <summary>未能进入操作时默认值为空。</summary>
+            public IDatabase? Database { get; } = database;
+
+            /// <summary>旧发布订阅接口允许 SDK 在暂时断线期间处理命令，显式关闭后给出明确异常。</summary>
+            public ISubscriber Subscriber => Database?.Multiplexer.GetSubscriber()
+                ?? throw new InvalidOperationException("Redis 连接未打开或已关闭");
+
+            /// <inheritdoc/>
+            public void Dispose() => owner?.EndOperation(Database);
+        }
+
+        /// <summary>与关闭流程互斥地获取快照，避免先检查状态、后读取已清空或已替换的字段。</summary>
+        /// <param name="requireConnected">存储操作沿用离线时的原返回值，原生发布订阅由 SDK 决定重连策略。</param>
+        /// <returns>只供当前调用使用的操作作用域，默认值不持有连接。</returns>
+        private OperationScope BeginOperation(bool requireConnected = true)
+        {
+            lock (operationLock)
+            {
+                if (disposed || closing || database == null || conn == null || (requireConnected && !conn.IsConnected))
+                    return default;
+
+                activeOperations++;
+                return new OperationScope(this, database);
+            }
+        }
+
+        /// <summary>操作结束后归还连接使用权，正常运行期间不触发任何等待。</summary>
+        /// <param name="snapshot">用于识别关闭超时后才退出的旧连接操作。</param>
+        private void EndOperation(IDatabase? snapshot)
+        {
+            lock (operationLock)
+            {
+                if (ReferenceEquals(snapshot, database) && --activeOperations == 0)
+                    drained?.TrySetResult();
+            }
+        }
+
         /// <inheritdoc/>
         public override void Dispose()
         {
@@ -111,14 +162,18 @@ namespace Snet.Redis
                     // 先取得数据库再对外发布连接，数据库编号无效时也必须释放客户端。
                     try
                     {
-                        db = client.GetDatabase(basics.DataBaseID);
+                        var selected = client.GetDatabase(basics.DataBaseID);
+                        lock (operationLock)
+                        {
+                            database = selected;
+                            conn = client;
+                        }
                     }
                     catch
                     {
                         await client.DisposeAsync().ConfigureAwait(false);
                         throw;
                     }
-                    conn = client;
                     AddRegisterEvent();
                 }
                 finally
@@ -159,22 +214,47 @@ namespace Snet.Redis
                     if (client == null)
                         return await EndOperateAsync(hardClose, "未连接", token: token).ConfigureAwait(false);
 
-                    closing = true;
-                    conn = null;
-                    db = null;
-                    subscriptions.Clear();
-                    try
+                    Task pending;
+                    lock (operationLock)
                     {
-                        await client.CloseAsync(allowCommandsToComplete: !hardClose).ConfigureAwait(false);
+                        closing = true;
+                        conn = null;
+                        drained = activeOperations == 0 ? null : new(TaskCreationOptions.RunContinuationsAsynchronously);
+                        pending = drained?.Task ?? Task.CompletedTask;
                     }
-                    finally
+                    subscriptions.Clear();
+                    await using (client.ConfigureAwait(false))
                     {
-                        await client.DisposeAsync().ConfigureAwait(false);
+                        RemoveRegisterEvent(client);
+                        try
+                        {
+                            // 限制等待时间，避免用户提供的惰性枚举或序列化代码阻塞释放。
+                            await pending.WaitAsync(TimeSpan.FromMilliseconds(client.TimeoutMilliseconds)).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            try
+                            {
+                                // 连接由本实例独占。完成 SDK 队列并移除原生回调，防止外部保留连接时引用插件。
+                                await client.GetSubscriber().UnsubscribeAllAsync(CommandFlags.FireAndForget).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                await client.CloseAsync(allowCommandsToComplete: !hardClose).ConfigureAwait(false);
+                            }
+                        }
                     }
                 }
                 finally
                 {
-                    closing = false;
+                    lock (operationLock)
+                    {
+                        // 超时退出的旧调用持有独立快照，不能影响下一次打开后的计数。
+                        database = null;
+                        activeOperations = 0;
+                        drained = null;
+                        closing = false;
+                    }
                     lifecycle.Release();
                 }
                 return await EndOperateAsync(true, token: token).ConfigureAwait(false);
@@ -208,11 +288,12 @@ namespace Snet.Redis
         public async Task<OperateResult> GetBaseObjectAsync(CancellationToken token = default)
         {
             await BegOperateAsync(token);
-            if (!(await GetStatusAsync(token)).GetDetails(out string? message))
-            {
-                return await EndOperateAsync(false, message, token: token);
-            }
-            return await EndOperateAsync(true, resultData: conn, token: token);
+            var client = conn;
+            if (!(await GetStatusAsync(token).ConfigureAwait(false)).GetDetails(out string? message))
+                return await EndOperateAsync(false, message, token: token).ConfigureAwait(false);
+            if (client == null || client != conn)
+                return await EndOperateAsync(false, "连接已变化", token: token).ConfigureAwait(false);
+            return await EndOperateAsync(true, resultData: client, token: token).ConfigureAwait(false);
         }
 
         #region 注册事件
@@ -222,17 +303,30 @@ namespace Snet.Redis
         /// </summary>
         private void AddRegisterEvent()
         {
-            if (GetStatus().Status && conn != null)
-            {
-                conn.ConnectionRestored += Conn_ConnectionRestored;
-                conn.ConnectionFailed += Conn_ConnectionFailed;
-                conn.ErrorMessage += Conn_ErrorMessage;
-                conn.ConfigurationChanged += Conn_ConfigurationChanged;
-                conn.HashSlotMoved += Conn_HashSlotMoved;
-                conn.InternalError += Conn_InternalError;
-                conn.ConfigurationChangedBroadcast += Conn_ConfigurationChangedBroadcast;
-            }
+            if (conn is not { } client)
+                return;
+            client.ConnectionRestored += Conn_ConnectionRestored;
+            client.ConnectionFailed += Conn_ConnectionFailed;
+            client.ErrorMessage += Conn_ErrorMessage;
+            client.ConfigurationChanged += Conn_ConfigurationChanged;
+            client.HashSlotMoved += Conn_HashSlotMoved;
+            client.InternalError += Conn_InternalError;
+            client.ConfigurationChangedBroadcast += Conn_ConfigurationChangedBroadcast;
         }
+
+        /// <summary>解绑实际关闭的连接，防止外部保留的底层对象继续引用插件。</summary>
+        /// <param name="client">已从当前实例摘除的连接。</param>
+        private void RemoveRegisterEvent(IConnectionMultiplexer client)
+        {
+            client.ConnectionRestored -= Conn_ConnectionRestored;
+            client.ConnectionFailed -= Conn_ConnectionFailed;
+            client.ErrorMessage -= Conn_ErrorMessage;
+            client.ConfigurationChanged -= Conn_ConfigurationChanged;
+            client.HashSlotMoved -= Conn_HashSlotMoved;
+            client.InternalError -= Conn_InternalError;
+            client.ConfigurationChangedBroadcast -= Conn_ConfigurationChangedBroadcast;
+        }
+
         /// <summary>
         /// 建立物理连接时
         /// </summary>
@@ -240,7 +334,7 @@ namespace Snet.Redis
         /// <param name="e"></param>
         private void Conn_ConnectionRestored(object? sender, ConnectionFailedEventArgs e)
         {
-            OnInfoEventHandler(sender, new EventInfoResult(true, $"{nameof(Conn_ConnectionRestored)}: {e.Exception}"));
+            OnInfoEventHandler(sender, new EventInfoResult(true, $"{nameof(Conn_ConnectionRestored)}: {e.ConnectionType}"));
         }
 
         /// <summary>
@@ -300,12 +394,19 @@ namespace Snet.Redis
         /// <param name="e"></param>
         private void Conn_ConnectionFailed(object? sender, ConnectionFailedEventArgs e)
         {
-            OnInfoEventHandler(sender, new EventInfoResult(true, $"{nameof(Conn_ConnectionFailed)}: {e.Exception}"));
+            OnInfoEventHandler(sender, new EventInfoResult(false, $"{nameof(Conn_ConnectionFailed)}: {e.FailureType}"));
         }
 
 
 
         #endregion 注册事件
+
+        /// <summary>不存在的键、字段或空列表返回默认值。已存在但格式错误的数据仍报告反序列化错误。</summary>
+        /// <typeparam name="T">目标数据类型。</typeparam>
+        /// <param name="value">Redis 返回的原始值。</param>
+        /// <returns>反序列化后的对象或默认值。</returns>
+        private static T? DeserializeValue<T>(RedisValue value)
+            => value.IsNull ? default : JsonSerializer.Deserialize<T>(value.ToString());
 
         #region String 操作
         /// <summary>
@@ -316,10 +417,11 @@ namespace Snet.Redis
         /// <returns>返回结果（true表示成功）</returns>
         public bool StringSet(string key, string value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
 
-                return db.StringSet(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value, new TimeSpan(0, 0, 0, 0, basics.Expiry));
+                return db.StringSet(GTAG(key), value, new TimeSpan(0, 0, 0, 0, basics.Expiry));
             }
             else
             {
@@ -334,9 +436,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true表示成功）</returns>
         public string? StringGet(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.StringGet(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return db.StringGet(GTAG(key));
             }
             else
             {
@@ -351,9 +454,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true表示成功）</returns>
         public bool StringSet(IEnumerable<KeyValuePair<string, string>> keyValuePairs)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.StringSet(keyValuePairs.Select(x => new KeyValuePair<RedisKey, RedisValue>(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(x.Key) : x.Key, x.Value)).ToArray());
+                return db.StringSet(keyValuePairs.Select(x => new KeyValuePair<RedisKey, RedisValue>(GTAG(x.Key), x.Value)).ToArray());
             }
             else
             {
@@ -369,9 +473,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true表示成功）</returns>
         public bool StringSet<T>(string key, T value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.StringSet(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value?.ToJson(), new TimeSpan(0, 0, 0, 0, basics.Expiry));
+                return db.StringSet(GTAG(key), value?.ToJson(), new TimeSpan(0, 0, 0, 0, basics.Expiry));
             }
             else
             {
@@ -386,9 +491,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true表示成功）</returns>
         public T? StringGet<T>(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return JsonSerializer.Deserialize<T>(db.StringGet(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key).ToString());
+                return DeserializeValue<T>(db.StringGet(GTAG(key)));
             }
             else
             {
@@ -404,9 +510,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true表示成功）</returns>
         public async Task<bool> StringSetAsync(string key, string value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.StringSetAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value, new TimeSpan(0, 0, 0, 0, basics.Expiry));
+                return await db.StringSetAsync(GTAG(key), value, new TimeSpan(0, 0, 0, 0, basics.Expiry)).ConfigureAwait(false);
             }
             else
             {
@@ -418,13 +525,13 @@ namespace Snet.Redis
         /// 获取单个值
         /// </summary>
         /// <param name="key">键</param>
-        /// <param name="expiry">时间间隔</param>
-        /// <returns>返回结果（true表示成功）</returns>
+        /// <returns>键对应的字符串，键不存在或未连接时返回 null。</returns>
         public async Task<string?> StringGetAsync(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.StringGetAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return await db.StringGetAsync(GTAG(key)).ConfigureAwait(false);
             }
             else
             {
@@ -439,9 +546,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true表示成功）</returns>
         public async Task<bool> StringSetAsync(IEnumerable<KeyValuePair<string, string>> keyValuePairs)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.StringSetAsync(keyValuePairs.Select(x => new KeyValuePair<RedisKey, RedisValue>(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(x.Key) : x.Key, x.Value)).ToArray());
+                return await db.StringSetAsync(keyValuePairs.Select(x => new KeyValuePair<RedisKey, RedisValue>(GTAG(x.Key), x.Value)).ToArray()).ConfigureAwait(false);
             }
             return false;
         }
@@ -454,9 +562,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true表示成功）</returns>
         public async Task<bool> StringSetAsync<T>(string key, T value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.StringSetAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value?.ToJson(), new TimeSpan(0, 0, 0, 0, basics.Expiry));
+                return await db.StringSetAsync(GTAG(key), value?.ToJson(), new TimeSpan(0, 0, 0, 0, basics.Expiry)).ConfigureAwait(false);
             }
             else
             {
@@ -471,9 +580,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true表示成功）</returns>
         public async Task<T?> StringGetAsync<T>(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return JsonSerializer.Deserialize<T>((await db.StringGetAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key)).ToString());
+                return DeserializeValue<T>(await db.StringGetAsync(GTAG(key)).ConfigureAwait(false));
             }
             else
             {
@@ -492,9 +602,10 @@ namespace Snet.Redis
         /// <returns></returns>
         public string? ListLeftPop(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.ListLeftPop(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return db.ListLeftPop(GTAG(key));
             }
             else
             {
@@ -509,9 +620,10 @@ namespace Snet.Redis
         /// <returns></returns>
         public string? ListRightPop(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.ListRightPop(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return db.ListRightPop(GTAG(key));
             }
             else
             {
@@ -527,9 +639,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public long ListRemove(string key, string value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.ListRemove(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value);
+                return db.ListRemove(GTAG(key), value);
             }
             else
             {
@@ -545,9 +658,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public long ListRightPush(string key, string value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.ListRightPush(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value);
+                return db.ListRightPush(GTAG(key), value);
             }
             else
             {
@@ -563,9 +677,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public long ListLeftPush(string key, string value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.ListLeftPush(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value);
+                return db.ListLeftPush(GTAG(key), value);
             }
             else
             {
@@ -580,9 +695,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public long ListLength(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.ListLength(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return db.ListLength(GTAG(key));
             }
             else
             {
@@ -597,11 +713,13 @@ namespace Snet.Redis
         /// <param name="start">起始点</param>
         /// <param name="stop">停止点</param>
         /// <returns></returns>
+        [return: MaybeNull]
         public IEnumerable<string?> ListRange(string key, long start = 0L, long stop = -1L)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return ConvertStrings(db.ListRange(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, start, stop));
+                return ConvertStrings(db.ListRange(GTAG(key), start, stop));
             }
             else
             {
@@ -616,9 +734,10 @@ namespace Snet.Redis
         /// <returns>返回反序列化后对象</returns>
         public T? ListLeftPop<T>(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return JsonSerializer.Deserialize<T>(db.ListLeftPop(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key).ToString());
+                return DeserializeValue<T>(db.ListLeftPop(GTAG(key)));
             }
             else
             {
@@ -633,9 +752,10 @@ namespace Snet.Redis
         /// <returns>返回反序列化后的对象</returns>
         public T? ListRightPop<T>(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return JsonSerializer.Deserialize<T>(db.ListRightPop(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key).ToString());
+                return DeserializeValue<T>(db.ListRightPop(GTAG(key)));
             }
             else
             {
@@ -651,9 +771,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public long ListRightPush<T>(string key, T value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.ListRightPush(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value?.ToJson());
+                return db.ListRightPush(GTAG(key), value?.ToJson());
             }
             else
             {
@@ -669,9 +790,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public long ListLeftPush<T>(string key, T value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.ListLeftPush(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value?.ToJson());
+                return db.ListLeftPush(GTAG(key), value?.ToJson());
             }
             else
             {
@@ -686,9 +808,10 @@ namespace Snet.Redis
         /// <returns></returns>
         public async Task<string?> ListLeftPopAsync(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.ListLeftPopAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return await db.ListLeftPopAsync(GTAG(key)).ConfigureAwait(false);
             }
             else
             {
@@ -703,9 +826,10 @@ namespace Snet.Redis
         /// <returns></returns>
         public async Task<string?> ListRightPopAsync(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.ListRightPopAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return await db.ListRightPopAsync(GTAG(key)).ConfigureAwait(false);
             }
             else
             {
@@ -721,9 +845,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public async Task<long> ListRemoveAsync(string key, string value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.ListRemoveAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value);
+                return await db.ListRemoveAsync(GTAG(key), value).ConfigureAwait(false);
             }
             else
             {
@@ -739,9 +864,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public async Task<long> ListRightPushAsync(string key, string value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.ListRightPushAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value);
+                return await db.ListRightPushAsync(GTAG(key), value).ConfigureAwait(false);
             }
             else
             {
@@ -757,9 +883,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public async Task<long> ListLeftPushAsync(string key, string value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.ListLeftPushAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value);
+                return await db.ListLeftPushAsync(GTAG(key), value).ConfigureAwait(false);
             }
             else
             {
@@ -774,9 +901,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public async Task<long> ListLengthAsync(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.ListLengthAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return await db.ListLengthAsync(GTAG(key)).ConfigureAwait(false);
             }
             else
             {
@@ -793,9 +921,10 @@ namespace Snet.Redis
         /// <returns>元素集合</returns>
         public async Task<IEnumerable<string?>?> ListRangeAsync(string key, long start = 0L, long stop = -1L)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                var result = await db.ListRangeAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, start, stop);
+                var result = await db.ListRangeAsync(GTAG(key), start, stop).ConfigureAwait(false);
                 return result.Select(x => x.ToString());
             }
             else
@@ -811,9 +940,10 @@ namespace Snet.Redis
         /// <returns>返回反序列化后的对象</returns>
         public async Task<T?> ListLeftPopAsync<T>(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return JsonSerializer.Deserialize<T>((await db.ListLeftPopAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key)).ToString());
+                return DeserializeValue<T>(await db.ListLeftPopAsync(GTAG(key)).ConfigureAwait(false));
             }
             else
             {
@@ -828,9 +958,10 @@ namespace Snet.Redis
         /// <returns>返回反序列化后的对象</returns>
         public async Task<T?> ListRightPopAsync<T>(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return JsonSerializer.Deserialize<T>((await db.ListRightPopAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key)).ToString());
+                return DeserializeValue<T>(await db.ListRightPopAsync(GTAG(key)).ConfigureAwait(false));
             }
             else
             {
@@ -846,9 +977,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public async Task<long> ListRightPushAsync<T>(string key, T value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.ListRightPushAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value?.ToJson());
+                return await db.ListRightPushAsync(GTAG(key), value?.ToJson()).ConfigureAwait(false);
             }
             else
             {
@@ -864,9 +996,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public async Task<long> ListLeftPushAsync<T>(string key, T value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.ListLeftPushAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, value.ToJson());
+                return await db.ListLeftPushAsync(GTAG(key), value.ToJson()).ConfigureAwait(false);
             }
             else
             {
@@ -886,9 +1019,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public bool HashExists(string key, string hashField)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.HashExists(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField);
+                return db.HashExists(GTAG(key), hashField);
             }
             else
             {
@@ -904,9 +1038,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public bool HashDelete(string key, string hashField)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.HashDelete(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField);
+                return db.HashDelete(GTAG(key), hashField);
             }
             else
             {
@@ -922,9 +1057,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1：表示失败）</returns>
         public long HashDelete(string key, IEnumerable<string> hashFields)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.HashDelete(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashFields.Select(x => (RedisValue)x).ToArray());
+                return db.HashDelete(GTAG(key), hashFields.Select(x => (RedisValue)x).ToArray());
             }
             else
             {
@@ -941,9 +1077,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public bool HashSet(string key, string hashField, string value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.HashSet(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField, value);
+                return db.HashSet(GTAG(key), hashField, value);
             }
             else
             {
@@ -958,9 +1095,10 @@ namespace Snet.Redis
         /// <param name="hashFields">字段容器</param>
         public void HashSet(string key, IEnumerable<KeyValuePair<string, string>> hashFields)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                db.HashSet(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashFields.Select(x => new HashEntry(x.Key, x.Value)).ToArray());
+                db.HashSet(GTAG(key), hashFields.Select(x => new HashEntry(x.Key, x.Value)).ToArray());
             }
         }
 
@@ -972,9 +1110,10 @@ namespace Snet.Redis
         /// <returns>返回结果</returns>
         public string? HashGet(string key, string hashField)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.HashGet(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField);
+                return db.HashGet(GTAG(key), hashField);
             }
             else
             {
@@ -988,11 +1127,13 @@ namespace Snet.Redis
         /// <param name="key">键</param>
         /// <param name="hashFields">字段</param>
         /// <returns>返回结果</returns>
+        [return: MaybeNull]
         public IEnumerable<string?> HashGet(string key, IEnumerable<string> hashFields)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return ConvertStrings(db.HashGet(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashFields.Select(x => (RedisValue)x).ToArray()));
+                return ConvertStrings(db.HashGet(GTAG(key), hashFields.Select(x => (RedisValue)x).ToArray()));
             }
             else
             {
@@ -1005,11 +1146,13 @@ namespace Snet.Redis
         /// </summary>
         /// <param name="key">键</param>
         /// <returns>返回结果</returns>
+        [return: MaybeNull]
         public IEnumerable<string?> HashKeys(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return ConvertStrings(db.HashKeys(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key));
+                return ConvertStrings(db.HashKeys(GTAG(key)));
             }
             else
             {
@@ -1022,11 +1165,13 @@ namespace Snet.Redis
         /// </summary>
         /// <param name="key">键</param>
         /// <returns>返回hash结果</returns>
+        [return: MaybeNull]
         public IEnumerable<string?> HashValues(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return ConvertStrings(db.HashValues(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key));
+                return ConvertStrings(db.HashValues(GTAG(key)));
             }
             else
             {
@@ -1043,9 +1188,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true:表示成功）</returns>
         public bool HashSet<T>(string key, string hashField, T value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.HashSet(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField, value?.ToJson());
+                return db.HashSet(GTAG(key), hashField, value?.ToJson());
             }
             else
             {
@@ -1061,9 +1207,10 @@ namespace Snet.Redis
         /// <returns></returns>
         public T? HashGet<T>(string key, string hashField)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return JsonSerializer.Deserialize<T>(db.HashGet(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField).ToString());
+                return DeserializeValue<T>(db.HashGet(GTAG(key), hashField));
             }
             else
             {
@@ -1079,9 +1226,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示存在）</returns>
         public async Task<bool> HashExistsAsync(string key, string hashField)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.HashExistsAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField);
+                return await db.HashExistsAsync(GTAG(key), hashField).ConfigureAwait(false);
             }
             else
             {
@@ -1097,9 +1245,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public async Task<bool> HashDeleteAsync(string key, string hashField)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.HashDeleteAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField);
+                return await db.HashDeleteAsync(GTAG(key), hashField).ConfigureAwait(false);
             }
             else
             {
@@ -1115,11 +1264,12 @@ namespace Snet.Redis
         /// <returns>返回删除结果（-1 表示失败）</returns>
         public async Task<long> HashDeleteAsync(string key, IEnumerable<string> hashFields)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
                 var fields = hashFields.Select(x => (RedisValue)x);
 
-                return await db.HashDeleteAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, fields.ToArray());
+                return await db.HashDeleteAsync(GTAG(key), fields.ToArray()).ConfigureAwait(false);
             }
             else
             {
@@ -1136,9 +1286,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true:表示成功）</returns>
         public async Task<bool> HashSetAsync(string key, string hashField, string value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.HashSetAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField, value);
+                return await db.HashSetAsync(GTAG(key), hashField, value).ConfigureAwait(false);
             }
             else
             {
@@ -1153,9 +1304,10 @@ namespace Snet.Redis
         /// <param name="hashFields"></param>
         public async Task HashSetAsync(string key, IEnumerable<KeyValuePair<string, string>> hashFields)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                await db.HashSetAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashFields.Select(x => new HashEntry(x.Key, x.Value)).ToArray());
+                await db.HashSetAsync(GTAG(key), hashFields.Select(x => new HashEntry(x.Key, x.Value)).ToArray()).ConfigureAwait(false);
             }
             else
             {
@@ -1171,9 +1323,10 @@ namespace Snet.Redis
         /// <returns>返回结果</returns>
         public async Task<string?> HashGetAsync(string key, string hashField)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.HashGetAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField);
+                return await db.HashGetAsync(GTAG(key), hashField).ConfigureAwait(false);
             }
             else
             {
@@ -1190,9 +1343,10 @@ namespace Snet.Redis
         /// <returns>返回结果</returns>
         public async Task<IEnumerable<string?>?> HashGetAsync(string key, IEnumerable<string> hashFields, string value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return ConvertStrings(await db.HashGetAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashFields.Select(x => (RedisValue)x).ToArray()));
+                return ConvertStrings(await db.HashGetAsync(GTAG(key), hashFields.Select(x => (RedisValue)x).ToArray()).ConfigureAwait(false));
             }
             else
             {
@@ -1207,9 +1361,10 @@ namespace Snet.Redis
         /// <returns>返回对应的hash字段值</returns>
         public async Task<IEnumerable<string?>?> HashKeysAsync(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return ConvertStrings(await db.HashKeysAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key));
+                return ConvertStrings(await db.HashKeysAsync(GTAG(key)).ConfigureAwait(false));
             }
             else
             {
@@ -1224,9 +1379,10 @@ namespace Snet.Redis
         /// <returns>返回hash中的所有值</returns>
         public async Task<IEnumerable<string?>?> HashValuesAsync(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return ConvertStrings(await db.HashValuesAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key));
+                return ConvertStrings(await db.HashValuesAsync(GTAG(key)).ConfigureAwait(false));
             }
             else
             {
@@ -1243,9 +1399,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true:表示成功）</returns>
         public async Task<bool> HashSetAsync<T>(string key, string hashField, T value)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.HashSetAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField, value?.ToJson());
+                return await db.HashSetAsync(GTAG(key), hashField, value?.ToJson()).ConfigureAwait(false);
             }
             else
             {
@@ -1261,9 +1418,10 @@ namespace Snet.Redis
         /// <returns></returns>
         public async Task<T?> HashGetAsync<T>(string key, string hashField)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return JsonSerializer.Deserialize<T>((await db.HashGetAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, hashField)).ToString());
+                return DeserializeValue<T>(await db.HashGetAsync(GTAG(key), hashField).ConfigureAwait(false));
             }
             else
             {
@@ -1284,9 +1442,10 @@ namespace Snet.Redis
         /// <returns></returns>
         public bool SortedSetAdd(string key, string member, double score)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.SortedSetAdd(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, member, score);
+                return db.SortedSetAdd(GTAG(key), member, score);
             }
             else
             {
@@ -1302,11 +1461,13 @@ namespace Snet.Redis
         /// <param name="stop"></param>
         /// <param name="order"></param>
         /// <returns></returns>
+        [return: MaybeNull]
         public IEnumerable<string> SortedSetRangeByRank(string key, long start = 0L, long stop = -1L, OrderType order = OrderType.Asc)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.SortedSetRangeByRank(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, start, stop, (Order)order).Select(x => x.ToString());
+                return db.SortedSetRangeByRank(GTAG(key), start, stop, (Order)order).Select(x => x.ToString());
             }
             else
             {
@@ -1321,9 +1482,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public long SortedSetLength(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.SortedSetLength(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return db.SortedSetLength(GTAG(key));
             }
             else
             {
@@ -1339,9 +1501,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true:表示成功）</returns>
         public bool SortedSetRemove(string key, string memebr)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.SortedSetRemove(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, memebr);
+                return db.SortedSetRemove(GTAG(key), memebr);
             }
             else
             {
@@ -1358,9 +1521,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true:表示成功）</returns>
         public bool SortedSetAdd<T>(string key, T member, double score)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.SortedSetAdd(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, member?.ToJson(), score);
+                return db.SortedSetAdd(GTAG(key), member?.ToJson(), score);
             }
             else
             {
@@ -1377,9 +1541,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public double SortedSetIncrement(string key, string member, double value = 1)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.SortedSetIncrement(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, member, value);
+                return db.SortedSetIncrement(GTAG(key), member, value);
             }
             else
             {
@@ -1395,9 +1560,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true:表示成功）</returns>
         public async Task<bool> SortedSetAddAsync(string key, string member, double score)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.SortedSetAddAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, member, score);
+                return await db.SortedSetAddAsync(GTAG(key), member, score).ConfigureAwait(false);
             }
             else
             {
@@ -1412,9 +1578,10 @@ namespace Snet.Redis
         /// <returns></returns>
         public async Task<IEnumerable<string?>?> SortedSetRangeByRankAsync(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return ConvertStrings(await db.SortedSetRangeByRankAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key));
+                return ConvertStrings(await db.SortedSetRangeByRankAsync(GTAG(key)).ConfigureAwait(false));
             }
             else
             {
@@ -1429,9 +1596,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public async Task<long> SortedSetLengthAsync(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.SortedSetLengthAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return await db.SortedSetLengthAsync(GTAG(key)).ConfigureAwait(false);
             }
             else
             {
@@ -1447,9 +1615,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true:表示成功）</returns>
         public async Task<bool> SortedSetRemoveAsync(string key, string memebr)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.SortedSetRemoveAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, memebr);
+                return await db.SortedSetRemoveAsync(GTAG(key), memebr).ConfigureAwait(false);
             }
             else
             {
@@ -1466,9 +1635,10 @@ namespace Snet.Redis
         /// <returns></returns>
         public async Task<bool> SortedSetAddAsync<T>(string key, T member, double score)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.SortedSetAddAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, member?.ToJson(), score);
+                return await db.SortedSetAddAsync(GTAG(key), member?.ToJson(), score).ConfigureAwait(false);
             }
             else
             {
@@ -1485,9 +1655,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public async Task<double> SortedSetIncrementAsync(string key, string member, double value = 1)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.SortedSetIncrementAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, member, value);
+                return await db.SortedSetIncrementAsync(GTAG(key), member, value).ConfigureAwait(false);
             }
             else
             {
@@ -1501,7 +1672,9 @@ namespace Snet.Redis
         [JsonConverter(typeof(JsonStringEnumConverter))]
         public enum OrderType
         {
+            /// <summary>分数从低到高。</summary>
             Asc,
+            /// <summary>分数从高到低。</summary>
             Desc
         }
 
@@ -1516,40 +1689,32 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public bool KeyDelete(string key)
         {
-            key = !string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key;
-
-            if (GetStatus().Status)
-            {
-                if (key.Contains("*"))
-                {
-                    RedisResult redisResult = FuzzyQuery(key).ConfigureAwait(false).GetAwaiter().GetResult();
-                    if (!redisResult.IsNull)
-                    {
-                        return !KeyDelete((string[])redisResult).Equals(-1);
-                    }
-                    return false;
-                }
-                else
-                {
-                    return db.KeyDelete(key);
-                }
-            }
-            else
-            {
+            using var operation = BeginOperation();
+            if (operation.Database is not { } db)
                 return false;
-            }
+
+            if (!key.Contains('*'))
+                return db.KeyDelete(GTAG(key));
+
+            // 前缀始终按字面值匹配，查询得到的物理键不再重复拼接 TAG。
+            string prefix = GTAG(string.Empty).Replace("\\", "\\\\").Replace("*", "\\*")
+                .Replace("?", "\\?").Replace("[", "\\[");
+            var matches = (RedisKey[]?)FuzzyQuery(db, prefix + key).GetAwaiter().GetResult();
+            // 保持原有批量语义，匹配结果为空也表示操作执行成功。
+            return matches != null && (matches.Length == 0 || db.KeyDelete(matches) >= 0);
         }
 
         /// <summary>
         /// 删除指定Key列表
         /// </summary>
-        /// <param name="keys">键容器</param>
+        /// <param name="keys">不含 TAG 的逻辑键集合，按精确键名删除。</param>
         /// <returns>移除指定键的数量(-1:表示失败)</returns>
         public long KeyDelete(IEnumerable<string> keys)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.KeyDelete(keys.Select(x => (RedisKey)x).ToArray());
+                return db.KeyDelete(keys.Select(x => (RedisKey)GTAG(x)).ToArray());
             }
             else
             {
@@ -1564,9 +1729,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public bool KeyExists(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.KeyExists(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return db.KeyExists(GTAG(key));
             }
             else
             {
@@ -1582,9 +1748,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public bool KeyRename(string key, string newKey)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.KeyRename(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, newKey);
+                return db.KeyRename(GTAG(key), GTAG(newKey));
             }
             else
             {
@@ -1600,9 +1767,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public bool KeyExpire(string key, TimeSpan? expiry)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return db.KeyExpire(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, expiry);
+                return db.KeyExpire(GTAG(key), expiry);
             }
             else
             {
@@ -1617,9 +1785,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public async Task<bool> KeyDeleteAsync(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.KeyDeleteAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return await db.KeyDeleteAsync(GTAG(key)).ConfigureAwait(false);
             }
             else
             {
@@ -1634,9 +1803,10 @@ namespace Snet.Redis
         /// <returns>返回结果（-1 表示失败）</returns>
         public async Task<long> KeyDeleteAsync(IEnumerable<string> keys)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.KeyDeleteAsync(keys.Select(x => (RedisKey)x).ToArray());
+                return await db.KeyDeleteAsync(keys.Select(x => (RedisKey)GTAG(x)).ToArray()).ConfigureAwait(false);
             }
             else
             {
@@ -1651,9 +1821,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public async Task<bool> KeyExistsAsync(string key)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.KeyExistsAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key);
+                return await db.KeyExistsAsync(GTAG(key)).ConfigureAwait(false);
             }
             else
             {
@@ -1669,9 +1840,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public async Task<bool> KeyRenameAsync(string key, string newKey)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.KeyRenameAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, newKey);
+                return await db.KeyRenameAsync(GTAG(key), GTAG(newKey)).ConfigureAwait(false);
             }
             else
             {
@@ -1687,9 +1859,10 @@ namespace Snet.Redis
         /// <returns>返回结果（true：表示成功）</returns>
         public async Task<bool> KeyExpireAsync(string key, TimeSpan? expiry)
         {
-            if (GetStatus().Status)
+            using var operation = BeginOperation();
+            if (operation.Database is { } db)
             {
-                return await db.KeyExpireAsync(!string.IsNullOrWhiteSpace(basics.TAG) ? GTAG(key) : key, expiry);
+                return await db.KeyExpireAsync(GTAG(key), expiry).ConfigureAwait(false);
             }
             else
             {
@@ -1737,6 +1910,9 @@ namespace Snet.Redis
                     return await EndOperateAsync(false, "主题无效或消息为 null", token: token).ConfigureAwait(false);
 
                 // 不使用 FireAndForget。命令发出后等待实际结果，避免取消引发重复投递。
+                using var operation = BeginOperation();
+                if (operation.Database?.Multiplexer != client)
+                    return await EndOperateAsync(false, "连接已变化", token: token).ConfigureAwait(false);
                 long count = await client.GetSubscriber().PublishAsync(RedisChannel.Literal(topic), content).ConfigureAwait(false);
                 return await EndOperateAsync(true, resultData: count, token: token).ConfigureAwait(false);
             }
@@ -1888,50 +2064,80 @@ namespace Snet.Redis
         /// <summary>
         /// 订阅
         /// </summary>
-        /// <param name="channel"></param>
-        /// <param name="handle"></param>
-        public void Subscribe(RedisChannel channel, Action<RedisChannel, RedisValue> handle) => conn.GetSubscriber().Subscribe(channel, handle);
+        /// <param name="channel">Redis 原生频道，不附加存储键前缀。</param>
+        /// <param name="handle">收到消息时调用的处理器。</param>
+        /// <exception cref="InvalidOperationException">实例尚未打开、正在关闭或已经释放。</exception>
+        public void Subscribe(RedisChannel channel, Action<RedisChannel, RedisValue> handle)
+        {
+            using var operation = BeginOperation(requireConnected: false);
+            operation.Subscriber.Subscribe(channel, handle);
+        }
 
         /// <summary>
         /// 发布
         /// </summary>
-        /// <param name="channel"></param>
-        /// <param name="message"></param>
-        /// <returns></returns>
-        public long Publish(RedisChannel channel, RedisValue message) => conn.GetSubscriber().Publish(channel, message);
+        /// <param name="channel">Redis 原生频道，不附加存储键前缀。</param>
+        /// <param name="message">待发布的消息。</param>
+        /// <returns>Redis 返回的订阅者数量。</returns>
+        /// <exception cref="InvalidOperationException">实例尚未打开、正在关闭或已经释放。</exception>
+        public long Publish(RedisChannel channel, RedisValue message)
+        {
+            using var operation = BeginOperation(requireConnected: false);
+            return operation.Subscriber.Publish(channel, message);
+        }
 
         /// <summary>
         /// 发布（使用序列化）
         /// </summary>
-        /// <typeparam name="T"></typeparam>
-        /// <param name="channel"></param>
-        /// <param name="message"></param>
-        /// <returns></returns>
-        public long Publish<T>(RedisChannel channel, T message) => conn.GetSubscriber().Publish(channel, message?.ToJson());
+        /// <typeparam name="T">序列化为 JSON 的消息类型。</typeparam>
+        /// <param name="channel">Redis 原生频道，不附加存储键前缀。</param>
+        /// <param name="message">待发布的消息。</param>
+        /// <returns>Redis 返回的订阅者数量。</returns>
+        /// <exception cref="InvalidOperationException">实例尚未打开、正在关闭或已经释放。</exception>
+        public long Publish<T>(RedisChannel channel, T message)
+        {
+            using var operation = BeginOperation(requireConnected: false);
+            return operation.Subscriber.Publish(channel, message?.ToJson());
+        }
 
         /// <summary>
         /// 订阅
         /// </summary>
-        /// <param name="channel"></param>
-        /// <param name="handle"></param>
-        public async Task SubscribeAsync(RedisChannel channel, Action<RedisChannel, RedisValue> handle) => await conn.GetSubscriber().SubscribeAsync(channel, handle);
+        /// <param name="channel">Redis 原生频道，不附加存储键前缀。</param>
+        /// <param name="handle">收到消息时调用的处理器。</param>
+        /// <exception cref="InvalidOperationException">实例尚未打开、正在关闭或已经释放。</exception>
+        public async Task SubscribeAsync(RedisChannel channel, Action<RedisChannel, RedisValue> handle)
+        {
+            using var operation = BeginOperation(requireConnected: false);
+            await operation.Subscriber.SubscribeAsync(channel, handle).ConfigureAwait(false);
+        }
 
         /// <summary>
         /// 发布
         /// </summary>
-        /// <param name="channel"></param>
-        /// <param name="message"></param>
-        /// <returns></returns>
-        public async Task<long> PublishAsync(RedisChannel channel, RedisValue message) => await conn.GetSubscriber().PublishAsync(channel, message);
+        /// <param name="channel">Redis 原生频道，不附加存储键前缀。</param>
+        /// <param name="message">待发布的消息。</param>
+        /// <returns>Redis 返回的订阅者数量。</returns>
+        /// <exception cref="InvalidOperationException">实例尚未打开、正在关闭或已经释放。</exception>
+        public async Task<long> PublishAsync(RedisChannel channel, RedisValue message)
+        {
+            using var operation = BeginOperation(requireConnected: false);
+            return await operation.Subscriber.PublishAsync(channel, message).ConfigureAwait(false);
+        }
 
         /// <summary>
         /// 发布（使用序列化）
         /// </summary>
-        /// <typeparam name="T"></typeparam>
-        /// <param name="channel"></param>
-        /// <param name="message"></param>
-        /// <returns></returns>
-        public async Task<long> PublishAsync<T>(RedisChannel channel, T message) => await conn.GetSubscriber().PublishAsync(channel, message?.ToJson());
+        /// <typeparam name="T">序列化为 JSON 的消息类型。</typeparam>
+        /// <param name="channel">Redis 原生频道，不附加存储键前缀。</param>
+        /// <param name="message">待发布的消息。</param>
+        /// <returns>Redis 返回的订阅者数量。</returns>
+        /// <exception cref="InvalidOperationException">实例尚未打开、正在关闭或已经释放。</exception>
+        public async Task<long> PublishAsync<T>(RedisChannel channel, T message)
+        {
+            using var operation = BeginOperation(requireConnected: false);
+            return await operation.Subscriber.PublishAsync(channel, message?.ToJson()).ConfigureAwait(false);
+        }
 
         #endregion 发布订阅 操作
 
@@ -1942,7 +2148,7 @@ namespace Snet.Redis
         /// <returns>返回前缀 + 键</returns>
         private string GTAG(string key)
         {
-            return $"{basics.TAG}{key}";
+            return string.IsNullOrWhiteSpace(basics.TAG) ? key : $"{basics.TAG}{key}";
         }
 
         /// <summary>
@@ -1960,8 +2166,9 @@ namespace Snet.Redis
         /// <summary>
         /// 模糊查询
         /// </summary>
+        /// <param name="db">本次删除使用的同一个数据库快照。</param>
         /// <param name="key">键</param>
-        private async Task<RedisResult> FuzzyQuery(string key) => await db.ScriptEvaluateAsync(LuaScript.Prepare(
+        private static Task<RedisResult> FuzzyQuery(IDatabase db, string key) => db.ScriptEvaluateAsync(LuaScript.Prepare(
                 " local res = redis.call('KEYS', @keypattern) " +
                 " return res "), new { @keypattern = key });
 
