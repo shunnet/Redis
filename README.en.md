@@ -1,0 +1,133 @@
+<h1 align="center">Redis</h1>
+
+<p align="center">
+  <img width="120" height="120" src="https://api.snet.cn/pic/nuget.png" alt="Snet Logo"/>
+</p>
+
+<p align="center">
+  <b>Redis client for C#</b>
+</p>
+
+<p align="center">
+
+  <img src="https://img.shields.io/badge/.NET-10.0%20%7C%2011.0-purple.svg"/>
+  <img src="https://img.shields.io/badge/license-MIT-green"/>
+  <img src="https://img.shields.io/github/stars/shunnet/Redis?style=social"/>
+
+</p>
+
+<p align="center">
+  Caching · Pub/Sub · Redis Streams
+</p>
+
+<p align="center">
+  <a href="https://snet.cn"><b>🌐 Website</b></a> ·
+  <a href="https://github.com/shunnet/Redis"><b>📦 GitHub</b></a>
+</p>
+
+[简体中文](README.md) · English
+
+## Getting started
+
+Snet.Redis wraps StackExchange.Redis for .NET 10 and 11. Use `RedisOperate` for strings, hashes, lists, sets, sorted sets and SNET IMq messaging. Each example is a separate console program with implicit usings enabled. Use a dedicated development database. For the features described here, use a build that includes these changes.
+
+```sh
+dotnet add package Snet.Redis
+```
+
+### Cache
+
+This example stores a string for 60 seconds. `TAG` prefixes ordinary cache keys and `Expiry` is in milliseconds.
+
+```csharp
+using Snet.Redis;
+
+await using var cache = new RedisOperate(new RedisData.Basics
+{
+    ConnectStr = "127.0.0.1:6379",
+    DataBaseID = 0,
+    TAG = "demo:",
+    Expiry = 60_000
+});
+var opened = await cache.OnAsync();
+if (!opened.Status) throw new InvalidOperationException(opened.Message);
+if (!cache.StringSet("device:7", "ready")) throw new IOException();
+Console.WriteLine(cache.StringGet("device:7"));
+```
+
+## Choosing a transport
+
+| IMq mode | Delivery | Publish result |
+|---|---|---|
+| `PubSub` (default) | Live broadcast. Offline subscribers miss messages. | Number of subscribers reported by Redis |
+| `Streams` (Redis 6.2+) | Messages stay in a stream. Consumers in a group share the work. Each group has its own position. | Message ID after Redis accepts the write or the local outbox stores it |
+
+Set `TransportMode` before opening the instance. Close and reopen after changing transport settings. Use `ProduceAsync`, `ConsumeAsync` and `UnConsumeAsync` through IMq. Native `Publish` and `Subscribe` always use Pub/Sub. A successful publish does not confirm downstream processing.
+
+### Publish and consume on the same instance
+
+Run against a local Redis server and press Ctrl+C to exit. The example prints one UTF-8 message and acknowledges it. In production, persist the ID with the business operation, commit, then call `Acknowledge` before returning. Acknowledge an already committed ID without repeating the operation.
+
+```csharp
+using Snet.Redis;
+
+using var stop = new CancellationTokenSource();
+Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+await using var mq = new RedisOperate(new RedisData.Basics
+{
+    ConnectStr = "127.0.0.1:6379",
+    SN = "demo-worker-01",
+    TransportMode = RedisData.RedisTransportMode.Streams,
+    StreamGroup = "demo-monitor",
+    StreamMaxLength = 100_000
+});
+
+mq.OnDataEventAsync += (_, e) =>
+{
+    if (mq.GetStreamMessageId(e) is not Guid id) throw new InvalidDataException();
+    Console.WriteLine($"{id} {e.ResultData}");
+    if (!mq.Acknowledge(e)) throw new InvalidOperationException();
+    return Task.CompletedTask;
+};
+
+var opened = await mq.OnAsync();
+if (!opened.Status) throw new InvalidOperationException(opened.Message);
+var subscription = await mq.ConsumeAsync("demo.telemetry");
+if (!subscription.Status) throw new InvalidOperationException(subscription.Message);
+
+Guid messageId = Guid.NewGuid();
+var sent = await mq.ProduceStreamAsync("demo.telemetry", messageId, "online"u8.ToArray());
+if (!sent.Status) throw new IOException(sent.Message);
+try { await Task.Delay(Timeout.Infinite, stop.Token); }
+catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+```
+
+### Delivery and recovery
+
+- Use a stable, unique `SN` per worker. A new group starts at the oldest retained entry. Wait for all handlers to succeed. Missing acknowledgement, an exception or a failed event leaves the entry pending for retry. Acknowledging records intent. The plugin sends XACK after successful handling.
+- Delivery is at least once. Retry `ProduceStreamAsync` with the same topic, nonempty ID and identical bytes. A conflicting payload is rejected within the deduplication window. A crash after a business commit, an expired lease or a server clock jump can cause redelivery. Keep business operations idempotent.
+- An established session can persist pending writes while disconnected. Reopen with the same outbox path, endpoints, database and SN to replay them. A full or unwritable outbox can reject a publish. Protect the directory and monitor free space. Configure Redis persistence and capacity for your durability requirements. Avoid key eviction.
+- `ResponseType` defaults to UTF-8 `Content`. Use `Bytes` for binary data or `ContentWithTopic` for text with its topic. Stream keys are independent of the ordinary cache prefix.
+
+### Streams configuration
+
+| Property | Default | Meaning |
+|---|---|---|
+| `StreamGroup` | `snet` | Consumer group |
+| `StreamClaimIdleMs` | 60000 | Minimum idle time before takeover, at least 1000 ms. Allow for scheduling pauses and clock skew. |
+| `StreamDedupSeconds` | 86400 | Positive deduplication window. Cover the longest expected retry and replay interval. |
+| `StreamMaxLength` | 0 | Retained entries per topic. Zero disables this limit. |
+| `StreamRetentionSeconds` | 0 | Retention age in seconds. Zero disables this limit. |
+| `StreamCleanupIntervalSeconds` | 60 | Positive cleanup interval while consuming |
+| `StreamOutboxDirectory` | empty | Defaults to the local application data directory under `Snet.Redis/Outbox` |
+| `StreamOutboxCapacity` | 10000 | Maximum local pending records per instance, at least 1 |
+
+When either enabled retention limit is exceeded, cleanup removes only a contiguous prefix delivered to all existing groups with no pending entries. A slow or abandoned group can keep the stream above the target. Monitor backlog and pending counts. Deduplication expiry is independent of stream retention.
+
+### Concurrency and performance
+
+An instance with active Stream subscriptions sends the first message immediately. The window closes at 16 requests or when the first reply arrives. Up to 15 waiting messages for one topic share a Lua invocation if their combined payload fits in 64 KiB. Each ID is checked separately. Mixed topics and larger batches use individual commands. Messages over 64 KiB, outbox replay and publisher-only instances bypass the window. No batching timer is used.
+
+Deduplication uses up to 256 hash shards per topic and compares complete IDs and payload digests. Measure publish latency and time to drain acknowledgements separately. Smaller bursts can wait for the first reply. The batch size does not limit total outstanding calls.
+
+[Project website](https://snet.cn) · [StackExchange.Redis](https://stackexchange.github.io/StackExchange.Redis/) · [MIT license](LICENSE)

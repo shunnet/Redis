@@ -1,4 +1,4 @@
-﻿<h1 align="center">Redis</h1>
+<h1 align="center">Redis</h1>
 
 <p align="center">
   <img width="120" height="120" src="https://api.snet.cn/pic/nuget.png" alt="Snet Logo"/>
@@ -25,115 +25,109 @@
   <a href="https://github.com/shunnet/Redis"><b>📦 GitHub</b></a>
 </p>
 
+简体中文 · [English](README.en.md)
 
-## 📖 简介
+## 快速开始
 
-在现代系统中，`快速响应 / 缓存 / 会话存储 / 队列` 等应用场景越来越常见。  
-**shunnet/Redis** 致力于提供一个 **简洁 · 可靠 · 高性能** 的内存数据库解决方案，作为缓存或服务组件的数据层支撑。  
+Snet.Redis 基于 StackExchange.Redis，面向 .NET 10 和 11。`RedisOperate` 提供字符串、哈希、列表、集合、有序集合操作和 SNET IMq 消息传输。以下示例为两个独立的控制台程序，启用隐式 using，建议在独立测试库运行。使用本文所述功能时，请选择包含对应改动的版本。
 
-✨ 特点：
-- ⚡ **极致性能**：数据操作均在内存中完成，避免磁盘 IO  
-- 🛠 **简洁接口**：支持字符串、哈希、列表、集合、有序集合等操作  
-- 🧩 **模块化 & 可扩展**：可灵活插入业务逻辑  
-- 🖥 **跨平台部署**：支持 Windows / Linux / Docker  
-- 🌱 **轻量设计**：无冗余依赖，快速集成  
-
-
-## 🎯 适用场景
-
-- 🔹 缓存层加速读写  
-- 🔹 会话 / 状态管理  
-- 🔹 简单队列 & 发布-订阅  
-- 🔹 边缘 / 嵌入式服务组件  
-- 🔹 微服务快速中间存储  
-
-
-## 🚀 快速开始
-
-### 📦 安装方式  
-
-通过 NuGet 获取：  
-
-```bash
+```sh
 dotnet add package Snet.Redis
 ```
 
-### 主要类 / 对象（示例）
+### 缓存读写
 
-- `RedisOperate`（入口类）
-  - 用法：`RedisOperate redisOperate = RedisOperate.Instance(new RedisData.Basics { ... });`
-  - 责任：管理与 Redis 的连接、提供常用的键/值操作、批量命令入口、序列化/反序列化封装等。
-- `RedisData.Basics`（配置结构）
-  - 常见字段（示例）：`ConnectStr`（"127.0.0.1:6379"）, `DataBaseID`, `Expiry`（过期时间毫秒）, `TAG`（键前缀）
-- 日志：示例中使用 `Snet.Log.LogHelper` 来记录运行信息（项目自带或依赖的日志封装）
-
-### 💡 使用示例
+示例保存一个有效期为 60 秒的字符串。`TAG` 是普通缓存键前缀，`Expiry` 单位为毫秒。
 
 ```csharp
-using Snet.Log;
 using Snet.Redis;
-using Snet.Utility;
 
-RedisOperate redisOperate = RedisOperate.Instance(new RedisData.Basics
+await using var cache = new RedisOperate(new RedisData.Basics
 {
     ConnectStr = "127.0.0.1:6379",
     DataBaseID = 0,
-    Expiry = 86400000,
-    TAG = "Samples:",
+    TAG = "demo:",
+    Expiry = 60_000
 });
-
-Console.WriteLine(redisOperate.Title());
-
-LogHelper.Info(redisOperate.On().ToJson(true));
-LogHelper.Info(redisOperate.KeyDelete("*").ToString());
-
-for (int i = 0; i < 10000; i++)
-{
-    LogHelper.Info(i.ToString());
-    string xmlstr = new data().ToXml();
-    LogHelper.Info(redisOperate.StringSet($"A{i}", xmlstr).ToString());
-    data? xml = redisOperate.StringGet($"A{i}")?.ToXmlEntity<data>();
-    Console.WriteLine(xml.ToJson(true));
-}
-
-LogHelper.Info(redisOperate.Off().ToJson(true));
-
-public class data
-{
-    public double a { get; set; } = new Random().NextDouble();
-    public double b { get; set; } = new Random().NextDouble();
-    public double c { get; set; } = new Random().NextDouble();
-    public double d { get; set; } = new Random().NextDouble();
-    public double e { get; set; } = new Random().NextDouble();
-    public double f { get; set; } = new Random().NextDouble();
-    public double g { get; set; } = new Random().NextDouble();
-}
+var opened = await cache.OnAsync();
+if (!opened.Status) throw new InvalidOperationException(opened.Message);
+if (!cache.StringSet("device:7", "ready")) throw new IOException();
+Console.WriteLine(cache.StringGet("device:7"));
 ```
 
+## 选择传输模式
 
-## 🔑 核心功能
+| IMq 模式 | 投递行为 | 发布成功时的返回值 |
+|---|---|---|
+| `PubSub`（默认） | 在线广播，离线期间的消息不补发 | Redis 返回的订阅者数量 |
+| `Streams`（Redis 6.2 及以上） | 消息写入流，同组消费者分担任务，各组独立维护进度 | Redis 已接受写入或本机待发记录已落盘时返回消息 ID |
 
-| 模块 / 功能        | 描述 |
-|---------------------|------|
-| 🔹 字符串 (String)  | 基础的 key-value 操作 |
-| 🔹 哈希 (Hash)      | 存储对象字段、支持批量操作 |
-| 🔹 列表 (List)      | 支持 push/pop、范围查询 |
-| 🔹 集合 (Set)       | 无序集合，支持交并差运算 |
-| 🔹 有序集合 (ZSet)  | 按分数排序的集合检索 |
-| 🔹 发布 / 订阅 (Pub/Sub) | 支持消息通信机制 |
+打开实例前设置 `TransportMode`。修改传输参数后关闭并重新打开实例。IMq 使用 `ProduceAsync`、`ConsumeAsync` 和 `UnConsumeAsync`。原生 `Publish`、`Subscribe` 始终使用 Pub/Sub。发布成功不代表下游已处理完成。
 
+### 同一实例收发消息
 
-## 🙏 致谢  
+连接本地 Redis，运行后按 Ctrl+C 退出。示例将 UTF-8 消息打印后确认。实际业务中，将消息 ID 与业务变更放在同一事务中持久化，提交成功后、回调返回前调用 `Acknowledge`。遇到已提交的 ID，直接确认，避免重复执行业务。
 
-- 🌐 [Snet.cn](https://snet.cn)  
-- 🔥 [StackExchange.Redis](https://stackexchange.github.io/StackExchange.Redis/)  
+```csharp
+using Snet.Redis;
 
+using var stop = new CancellationTokenSource();
+Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+await using var mq = new RedisOperate(new RedisData.Basics
+{
+    ConnectStr = "127.0.0.1:6379",
+    SN = "demo-worker-01",
+    TransportMode = RedisData.RedisTransportMode.Streams,
+    StreamGroup = "demo-monitor",
+    StreamMaxLength = 100_000
+});
 
-## 📜 许可证  
+mq.OnDataEventAsync += (_, e) =>
+{
+    if (mq.GetStreamMessageId(e) is not Guid id) throw new InvalidDataException();
+    Console.WriteLine($"{id} {e.ResultData}");
+    if (!mq.Acknowledge(e)) throw new InvalidOperationException();
+    return Task.CompletedTask;
+};
 
-![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)  
+var opened = await mq.OnAsync();
+if (!opened.Status) throw new InvalidOperationException(opened.Message);
+var subscription = await mq.ConsumeAsync("demo.telemetry");
+if (!subscription.Status) throw new InvalidOperationException(subscription.Message);
 
-本项目基于 **MIT** 协议开源。  
-详情请阅读 [LICENSE](LICENSE)。  
+Guid messageId = Guid.NewGuid();
+var sent = await mq.ProduceStreamAsync("demo.telemetry", messageId, "online"u8.ToArray());
+if (!sent.Status) throw new IOException(sent.Message);
+try { await Task.Delay(Timeout.Infinite, stop.Token); }
+catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+```
 
-⚠️ 注意：本软件按 “原样” 提供，作者不对使用后果承担责任。  
+### 确认和断线恢复
+
+- 每个工作实例设置稳定且唯一的 `SN`。新消费组从仍保留的最早条目开始。`Acknowledge` 登记确认意图，全部回调成功后才提交 XACK。未确认、异常或事件状态失败会保留待确认记录，供后续重试。
+- Streams 提供至少一次投递。重试 `ProduceStreamAsync` 时沿用同一主题、非空 ID 和相同字节。去重窗口内同 ID 不同内容会被拒绝。业务提交后确认前崩溃、租约过期或服务器时钟前跳都可能引发重投，业务端需持久化幂等。
+- 已建立的会话临时断线时可将消息写入本机待发目录。重启后使用相同目录、连接端点、数据库和 SN 才能恢复原记录。目录不可写或容量已满可能导致发布失败。限制目录访问权限并监控磁盘余量，根据可靠性要求配置 Redis 持久化、内存容量，并避免键被淘汰。
+- `ResponseType` 默认使用 UTF-8 文本 `Content`。二进制请选择 `Bytes`，需要主题及文本时选择 `ContentWithTopic`。流键与普通缓存前缀相互独立。
+
+### Streams 配置
+
+| 属性 | 默认值 | 说明 |
+|---|---|---|
+| `StreamGroup` | `snet` | 消费组名称 |
+| `StreamClaimIdleMs` | 60000 | 空闲接管间隔，至少 1000 毫秒。预留线程调度停顿和时钟误差。 |
+| `StreamDedupSeconds` | 86400 | 去重窗口，正整数秒。应覆盖最长重试和断线补发周期。 |
+| `StreamMaxLength` | 0 | 每个主题的目标保留条数，0 表示不限条数 |
+| `StreamRetentionSeconds` | 0 | 消息保留秒数，0 表示不限时长 |
+| `StreamCleanupIntervalSeconds` | 60 | 消费期间的清理间隔，正整数秒 |
+| `StreamOutboxDirectory` | 空字符串 | 默认使用本地应用数据目录下的 `Snet.Redis/Outbox` |
+| `StreamOutboxCapacity` | 10000 | 每实例本机待发容量，至少 1 条 |
+
+超过任一已启用的保留限制时，只能从流头连续清理所有现有消费组都已投递、且均无待确认记录的条目。积压或停止工作的消费组可能使流长度超过目标，应监控积压与待确认数量。去重记录独立过期。
+
+### 并发与性能
+
+同一实例存在活动 Streams 订阅时，首条消息立即发送。窗口满 16 个请求或首条回执到达时提交后续请求，不使用定时器。最多 15 条同主题待发消息在正文合计不超过 64 KiB 时共用一次 Lua 调用，每个 ID 独立核对。跨主题或超出批量限制的请求逐条执行。单条正文超过 64 KiB、纯发布实例和本机补发直接提交。
+
+每个主题按需使用最多 256 个去重 Hash 分片，使用完整 ID 和正文摘要判断重试。建议分别测量发布延迟和全部消费确认耗时。小批并发时，后续请求可能等待首条回执。窗口大小不限制调用方总并发数。
+
+[官方网站](https://snet.cn) · [StackExchange.Redis](https://stackexchange.github.io/StackExchange.Redis/) · [MIT 许可证](LICENSE)

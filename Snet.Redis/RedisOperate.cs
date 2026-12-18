@@ -2076,32 +2076,62 @@ namespace Snet.Redis
             """;
 
         /// <summary>先核对新旧发送记录。复用 ID 时迁移仍有效的旧确认，追加失败仅撤销本次发送预留。</summary>
-        private const string AppendScript = DedupWriteScript + """
-            local id = ARGV[5]
-            local record = redis.call('HGET', bucket, id)
-            local previous = live(record, 1) and string.sub(record, 7, 38) or redis.call('GET', KEYS[2])
-            if previous then
-                if previous ~= ARGV[3] then return -1 end
-                return 0
+        private const string AppendBodyScript = """
+            local function append(legacy, name, data, digest, seconds, id)
+                local record = redis.call('HGET', bucket, id)
+                local previous = live(record, 1) and string.sub(record, 7, 38) or redis.call('GET', legacy)
+                if previous then
+                    if previous ~= digest then return -1 end
+                    return 0
+                end
+                if live(record, 39) then
+                    local old = id .. string.sub(record, 7, 38) .. string.sub(record, 45)
+                    redis.call('HSET', bucket, old, string.sub(record, 39, 44))
+                end
+                local expires = milliseconds() + tonumber(seconds) * 1000
+                remember(id, struct.pack('>I6', expires) .. digest, expires)
+                local added = redis.pcall('XADD', KEYS[1], '*', 'id', name, 'data', data)
+                if type(added) == 'table' and added.err then
+                    -- HSET 已成功；若 ACL 禁止 HDEL 则写入失效值，避免下次误判为已发布。
+                    local undone = redis.pcall('HDEL', bucket, id)
+                    if type(undone) == 'table' and undone.err then redis.call('HSET', bucket, id, '') end
+                    return added
+                end
+                return 1
             end
-            if live(record, 39) then
-                local old = id .. string.sub(record, 7, 38) .. string.sub(record, 45)
-                redis.call('HSET', bucket, old, string.sub(record, 39, 44))
+
+            """;
+
+        /// <summary>单条发布沿用原有参数顺序，包含旧发送键以兼容尚未过期的记录。</summary>
+        private const string AppendScript = DedupWriteScript + AppendBodyScript + """
+            return append(KEYS[2], ARGV[1], ARGV[2], ARGV[3], ARGV[4], ARGV[5])
+            """;
+
+        /// <summary>
+        /// 同主题发布复用一次服务器时间和脚本上下文，分片键随当前消息切换。每条占一个位，
+        /// 分别记录冲突和异常。每个窗口至多 15 条后续请求，掩码不超过 15 位。
+        /// </summary>
+        private const string AppendBatchScript = DedupWriteScript + AppendBodyScript + """
+            local conflicts, failures = 0, 0
+            for i = 2, #KEYS, 2 do
+                local j = i * 2 - 2
+                bucket = KEYS[i+1]
+                local ok, value = pcall(append, KEYS[i], ARGV[j], ARGV[j+1], ARGV[j+2], ARGV[1], ARGV[j+3])
+                if not ok or type(value) ~= 'number' then
+                    failures = failures + 2^(i/2-1)
+                elseif value < 0 then
+                    conflicts = conflicts + 2^(i/2-1)
+                end
             end
-            local expires = milliseconds() + tonumber(ARGV[4]) * 1000
-            remember(id, struct.pack('>I6', expires) .. ARGV[3], expires)
-            local added = redis.pcall('XADD', KEYS[1], '*', 'id', ARGV[1], 'data', ARGV[2])
-            if type(added) == 'table' and added.err then
-                -- HSET 已成功；若 ACL 禁止 HDEL 则写入失效值，避免下次误判为已发布。
-                local undone = redis.pcall('HDEL', bucket, id)
-                if type(undone) == 'table' and undone.err then redis.call('HSET', bucket, id, '') end
-                return added
-            end
-            return 1
+            if conflicts == 0 and failures == 0 then return 0 end
+            return {conflicts, failures}
             """;
 
         /// <summary>Redis EVALSHA 协议指定的脚本标识，只用于查找脚本缓存。消息内容校验仍使用 SHA256。</summary>
         private static readonly byte[] appendScriptHash = SHA1.HashData(Encoding.UTF8.GetBytes(AppendScript));
+
+        /// <summary>窗口包含一条直发请求，其余位置与脚本的非负整数位掩码一一对应。</summary>
+        private const int StreamWriteWindow = 16;
 
         /// <summary>排队发布保留独立的消息 ID 和回执。连接故障交由各自调用执行原有本机持久化流程。</summary>
         private readonly record struct PendingWrite(StreamRecord Item, TaskCompletionSource Completion);
@@ -2117,7 +2147,7 @@ namespace Snet.Redis
             lock (session.Writes)
             {
                 session.Writes.Add(write);
-                if (session.Writes.Count == 16)
+                if (session.Writes.Count == StreamWriteWindow)
                     batch = TakeWrites(session.Writes);
                 else if (session.Writes.Count > 1)
                     return write.Completion.Task;
@@ -2168,9 +2198,98 @@ namespace Snet.Redis
             }
         }
 
-        /// <summary>合并网络提交，每条仍单独执行原子脚本、检查 ID 冲突并等待真实回执。</summary>
+        /// <summary>
+        /// 同主题小消息在同一哈希槽内执行，完整声明流键、旧去重键和分片键。
+        /// 仅单项异常沿用原 ID 走普通命令，以保留原有错误分类和断线落盘语义。
+        /// </summary>
+        private static async Task AppendTopicBatchAsync(StreamSession session, PendingWrite[] writes)
+        {
+            string key = GetStreamKey(writes[0].Item.Topic);
+            var keys = new RedisKey[1 + writes.Length * 2];
+            var values = new RedisValue[1 + writes.Length * 4];
+            keys[0] = key;
+            values[0] = session.DedupSeconds;
+            for (int i = 0; i < writes.Length; i++)
+            {
+                var item = writes[i].Item;
+                string id = item.Id.ToString("N");
+                byte[] field = item.Id.ToByteArray();
+                keys[1 + i * 2] = $"{key}:sent:{id}";
+                keys[2 + i * 2] = GetDedupKey(key, field);
+                values[1 + i * 4] = id;
+                values[2 + i * 4] = item.Payload;
+                values[3 + i * 4] = SHA256.HashData(item.Payload);
+                values[4 + i * 4] = field;
+            }
+
+            var reply = await session.Db.ScriptEvaluateAsync(AppendBatchScript, keys, values).ConfigureAwait(false);
+            if (reply.Resp2Type == ResultType.Integer && (long)reply == 0)
+            {
+                foreach (var write in writes)
+                    write.Completion.TrySetResult();
+                return;
+            }
+
+            var masks = (RedisResult[]?)reply;
+            if (masks is not { Length: 2 })
+                throw new InvalidDataException("流发布回执格式错误");
+            int conflicts = (int)masks[0];
+            int failures = (int)masks[1];
+            for (int i = 0; i < writes.Length; i++)
+            {
+                var write = writes[i];
+                if ((conflicts & (1 << i)) != 0)
+                    write.Completion.TrySetException(new InvalidDataException("消息 ID 已用于其他内容"));
+                else if ((failures & (1 << i)) == 0)
+                    write.Completion.TrySetResult();
+                else
+                {
+                    try
+                    {
+                        await AppendStreamAsync(session, write.Item).ConfigureAwait(false);
+                        write.Completion.TrySetResult();
+                    }
+                    catch (Exception ex)
+                    {
+                        write.Completion.TrySetException(ex);
+                    }
+                }
+            }
+        }
+
+        /// <summary>只合并同槽且正文总量不超过 64 KiB 的小批量，避免长脚本占用 Redis。</summary>
+        private static bool CanAppendTogether(PendingWrite[] writes)
+        {
+            if (writes.Length is < 2 or >= StreamWriteWindow)
+                return false;
+            int remaining = 65536;
+            string topic = writes[0].Item.Topic;
+            foreach (var write in writes)
+            {
+                remaining -= write.Item.Payload.Length;
+                if (remaining < 0 || write.Item.Topic != topic)
+                    return false;
+            }
+            return true;
+        }
+
+        /// <summary>合并网络提交。同主题小批量共用脚本，其他请求独立执行，逐条检查冲突并返回回执。</summary>
         private static async Task SendBatchAsync(StreamSession session, PendingWrite[] writes)
         {
+            if (CanAppendTogether(writes))
+            {
+                try
+                {
+                    await AppendTopicBatchAsync(session, writes).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    foreach (var write in writes)
+                        write.Completion.TrySetException(ex);
+                }
+                return;
+            }
+
             var replies = new Task<RedisResult>?[writes.Length];
             try
             {
