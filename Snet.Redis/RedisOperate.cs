@@ -1907,10 +1907,14 @@ namespace Snet.Redis
         private readonly record struct StreamSession(
             IDatabase Db, string Group, string Consumer, int IdleMs, int DedupSeconds, ResponseType Response,
             int MaxLength, int RetentionSeconds, int CleanupSeconds,
-            FileStream Lease, ConcurrentQueue<string> Pending, SemaphoreSlim Slots, CancellationTokenSource Stop);
+            FileStream Lease, ConcurrentQueue<string> Pending, SemaphoreSlim Slots, CancellationTokenSource Stop,
+            List<PendingWrite> Writes);
 
         /// <summary>与当前连接一起在 operationLock 保护下发布和摘除。</summary>
         private StreamSession? streams;
+
+        /// <summary>仅作为同实例收发的优化提示。订阅变更与发布交错时，两条路径使用相同的原子脚本。</summary>
+        private volatile bool hasStreamReaders;
 
         /// <summary>仅在 lifecycle 内增删，每个主题最多有一个活动消费任务。</summary>
         private readonly Dictionary<string, (CancellationTokenSource Stop, Task Worker)> readers = new(StringComparer.Ordinal);
@@ -1965,7 +1969,7 @@ namespace Snet.Redis
                 return new StreamSession(db, options.StreamGroup, options.SN, options.StreamClaimIdleMs,
                     options.StreamDedupSeconds, options.ResponseType, options.StreamMaxLength,
                     options.StreamRetentionSeconds, options.StreamCleanupIntervalSeconds, lease, new(files),
-                    new(options.StreamOutboxCapacity - files.Length, options.StreamOutboxCapacity), new());
+                    new(options.StreamOutboxCapacity - files.Length, options.StreamOutboxCapacity), new(), new());
             }
             catch
             {
@@ -2096,17 +2100,154 @@ namespace Snet.Redis
             return 1
             """;
 
-        /// <summary>消息内容按原始字节写入；散列仅用于检测消息 ID 冲突，不参与身份生成。</summary>
-        private static async Task AppendStreamAsync(StreamSession session, StreamRecord item)
+        /// <summary>Redis EVALSHA 协议指定的脚本标识，只用于查找脚本缓存。消息内容校验仍使用 SHA256。</summary>
+        private static readonly byte[] appendScriptHash = SHA1.HashData(Encoding.UTF8.GetBytes(AppendScript));
+
+        /// <summary>排队发布保留独立的消息 ID 和回执。连接故障交由各自调用执行原有本机持久化流程。</summary>
+        private readonly record struct PendingWrite(StreamRecord Item, TaskCompletionSource Completion);
+
+        /// <summary>
+        /// 每个会话独立合并并发写入。第一条立即提交，其余在首条返回或窗口已满时提交，绝不等待定时器。
+        /// 同一窗口仅队首已发出；满窗移交后，旧队首依靠回执实例识别自己的窗口，不能重复发送后续命令。
+        /// </summary>
+        private static Task AppendConcurrentAsync(StreamSession session, StreamRecord item)
+        {
+            var write = new PendingWrite(item, new(TaskCreationOptions.RunContinuationsAsynchronously));
+            PendingWrite[]? batch = null;
+            lock (session.Writes)
+            {
+                session.Writes.Add(write);
+                if (session.Writes.Count == 16)
+                    batch = TakeWrites(session.Writes);
+                else if (session.Writes.Count > 1)
+                    return write.Completion.Task;
+            }
+            if (batch == null)
+                _ = SendFirstAsync(session, write);
+            else
+                _ = SendBatchAsync(session, batch);
+            return write.Completion.Task;
+        }
+
+        /// <summary>仅在会话写锁内转交尚未发出的命令。网络 I/O、等待和回执通知始终在锁外。</summary>
+        private static PendingWrite[] TakeWrites(List<PendingWrite> writes)
+        {
+            if (writes.Count == 1)
+            {
+                writes.Clear();
+                return [];
+            }
+            var batch = new PendingWrite[writes.Count - 1];
+            writes.CopyTo(1, batch, 0, batch.Length);
+            writes.Clear();
+            return batch;
+        }
+
+        /// <summary>单条请求不等待其他发布。无论首条成功、冲突或失败，均移交已入队的后续请求。</summary>
+        private static async Task SendFirstAsync(StreamSession session, PendingWrite first)
+        {
+            try
+            {
+                await AppendStreamAsync(session, first.Item).ConfigureAwait(false);
+                first.Completion.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                first.Completion.TrySetException(ex);
+            }
+            finally
+            {
+                PendingWrite[]? batch = null;
+                lock (session.Writes)
+                {
+                    if (session.Writes.Count > 0 && session.Writes[0].Completion == first.Completion)
+                        batch = TakeWrites(session.Writes);
+                }
+                if (batch is { Length: > 0 })
+                    await SendBatchAsync(session, batch).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>合并网络提交，每条仍单独执行原子脚本、检查 ID 冲突并等待真实回执。</summary>
+        private static async Task SendBatchAsync(StreamSession session, PendingWrite[] writes)
+        {
+            var replies = new Task<RedisResult>?[writes.Length];
+            try
+            {
+                var batch = writes.Length > 1 ? session.Db.CreateBatch() : null;
+                for (int i = 0; i < writes.Length; i++)
+                {
+                    try
+                    {
+                        replies[i] = AppendCommand(batch ?? (IDatabaseAsync)session.Db, writes[i].Item, session.DedupSeconds);
+                    }
+                    catch (Exception ex)
+                    {
+                        writes[i].Completion.TrySetException(ex);
+                    }
+                }
+                batch?.Execute();
+            }
+            catch (Exception ex)
+            {
+                // 提交中断时库可能已使部分命令失败。观察其异常，未知结果由原 ID 重放保护。
+                foreach (var reply in replies)
+                    _ = reply?.ContinueWith(static t => { _ = t.Exception; }, CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                foreach (var write in writes)
+                    write.Completion.TrySetException(ex);
+                return;
+            }
+            for (int i = 0; i < replies.Length; i++)
+            {
+                if (replies[i] is not { } reply)
+                    continue;
+                try
+                {
+                    await CheckAppendAsync(session, writes[i].Item, reply).ConfigureAwait(false);
+                    writes[i].Completion.TrySetResult();
+                }
+                catch (Exception ex)
+                {
+                    writes[i].Completion.TrySetException(ex);
+                }
+            }
+        }
+
+        /// <summary>写入或相同内容重试均为成功，ID 与载荷冲突只向对应的发布方返回失败。</summary>
+        private static async Task CheckAppendAsync(StreamSession session, StreamRecord item, Task<RedisResult> reply)
+        {
+            RedisResult result;
+            try
+            {
+                result = await reply.ConfigureAwait(false);
+            }
+            catch (RedisServerException ex) when (ex.Message.StartsWith("NOSCRIPT", StringComparison.Ordinal))
+            {
+                // 服务重启或脚本缓存清空时，仅单独重试该命令一次，不重发其他已成功的命令。
+                result = await AppendCommand(session.Db, item, session.DedupSeconds).ConfigureAwait(false);
+            }
+            if ((long)result < 0)
+                throw new InvalidDataException("消息 ID 已用于其他内容");
+        }
+
+        /// <summary>纯发布、较大载荷、窗口首条及待发文件重放均直接执行。</summary>
+        private static Task AppendStreamAsync(StreamSession session, StreamRecord item)
+            => CheckAppendAsync(session, item, AppendCommand(session.Db, item, session.DedupSeconds));
+
+        /// <summary>直接发送与网络批处理共用同一原子脚本和存储格式。</summary>
+        private static Task<RedisResult> AppendCommand(IDatabaseAsync db, StreamRecord item, int seconds)
         {
             string key = GetStreamKey(item.Topic);
             string id = item.Id.ToString("N");
             byte[] field = item.Id.ToByteArray();
-            var result = await session.Db.ScriptEvaluateAsync(AppendScript,
-                [key, $"{key}:sent:{id}", GetDedupKey(key, field)],
-                [id, item.Payload, SHA256.HashData(item.Payload), session.DedupSeconds, field]).ConfigureAwait(false);
-            if ((long)result < 0)
-                throw new InvalidDataException("消息 ID 已用于其他内容");
+            RedisKey[] keys = [key, $"{key}:sent:{id}", GetDedupKey(key, field)];
+            RedisValue[] values = [id, item.Payload, SHA256.HashData(item.Payload), seconds, field];
+            // 字符串重载遇到 NOSCRIPT 会在原对象上自动重试，已执行的 IBatch 无法再次派发。
+            // 批内显式使用 EVALSHA，让缓存未命中返回到 CheckAppendAsync，在普通连接上补发。
+            return db is IBatch
+                ? db.ScriptEvaluateAsync(appendScriptHash, keys, values)
+                : db.ScriptEvaluateAsync(AppendScript, keys, values);
         }
 
         /// <summary>临时断线、超时、服务启动和切换主节点时，允许沿用同一消息 ID 重试。</summary>
@@ -2117,14 +2258,18 @@ namespace Snet.Redis
                    server.Message.StartsWith("READONLY", StringComparison.Ordinal));
 
         /// <summary>仅在连接中断或提交结果未知时本地持久化。临时文件刷盘后同目录改名，避免重放半条消息。</summary>
-        private static async Task<bool> SendStreamAsync(StreamSession session, StreamRecord item, CancellationToken token)
+        private async Task<bool> SendStreamAsync(StreamSession session, StreamRecord item, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             if (session.Db.Multiplexer.IsConnected)
             {
                 try
                 {
-                    await AppendStreamAsync(session, item).ConfigureAwait(false);
+                    // 限制每个窗口的消息体总量在 1 MiB 以内，避免大消息拖慢同批小消息。
+                    if (hasStreamReaders && item.Payload.Length <= 65536)
+                        await AppendConcurrentAsync(session, item).ConfigureAwait(false);
+                    else
+                        await AppendStreamAsync(session, item).ConfigureAwait(false);
                     return true;
                 }
                 catch (Exception ex) when (IsTransient(ex))
@@ -2559,6 +2704,7 @@ namespace Snet.Redis
                 foreach (var reader in readers.Values)
                     reader.Stop.Dispose();
                 readers.Clear();
+                hasStreamReaders = false;
                 replay = Task.CompletedTask;
                 session.Stop.Dispose();
             }
@@ -2678,6 +2824,7 @@ namespace Snet.Redis
                         token.ThrowIfCancellationRequested();
                         var stop = CancellationTokenSource.CreateLinkedTokenSource(session.Stop.Token);
                         readers.Add(topic, (stop, Task.Run(() => ReadStreamAsync(session, topic, stop.Token))));
+                        hasStreamReaders = true;
                         return await EndOperateAsync(true, token: token).ConfigureAwait(false);
                     }
                     if (subscriptions.ContainsKey(topic))
@@ -2756,6 +2903,7 @@ namespace Snet.Redis
                     {
                         if (!readers.Remove(topic, out var reader))
                             return await EndOperateAsync(false, "此主题不存在", token: token).ConfigureAwait(false);
+                        hasStreamReaders = readers.Count != 0;
                         using (reader.Stop)
                         {
                             reader.Stop.Cancel();
