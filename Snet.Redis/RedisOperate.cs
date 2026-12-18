@@ -1978,11 +1978,9 @@ namespace Snet.Redis
         /// 同一主题固定使用 256 个分片。按完整业务 ID 的摘要分散顺序 ID，分片号只负责路由，不参与去重判定。
         /// 保留主题的 Redis 哈希标签，确保 Lua 涉及的键在同一槽。分片规则属于存储格式，不随配置改变。
         /// </summary>
-        private static RedisKey GetDedupKey(string key, Guid id)
+        private static RedisKey GetDedupKey(string key, byte[] bytes)
         {
-            Span<byte> bytes = stackalloc byte[16];
             Span<byte> digest = stackalloc byte[32];
-            id.TryWriteBytes(bytes);
             SHA256.HashData(bytes, digest);
             return $"{key}:dedup:v1:{digest[0]:X2}";
         }
@@ -1994,10 +1992,17 @@ namespace Snet.Redis
         private const string DedupReadScript = """
             redis.replicate_commands()
             local bucket = KEYS[#KEYS]
-            local clock = redis.call('TIME')
-            local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+            -- 仅在校验已存在的记录或写入期限时读取一次服务器时间。
+            local now
+            local function milliseconds()
+                if not now then
+                    local clock = redis.call('TIME')
+                    now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+                end
+                return now
+            end
             local function live(value, offset)
-                return value and #value >= offset + 5 and struct.unpack('>I6', value, offset) > now
+                return value and #value >= offset + 5 and struct.unpack('>I6', value, offset) > milliseconds()
             end
 
             """;
@@ -2024,12 +2029,28 @@ namespace Snet.Redis
             """;
 
         /// <summary>
-        /// 分片在最后一条记录到期后整体过期。活跃分片每 32 次写入推进一次扫描，最多回收 128 个过期字段。
-        /// 只回收所有期限均已结束的字段。游标和计数字段仅 1 字节，与业务字段隔离。
+        /// 分片最晚期限控制整体过期。在最早可能过期前跳过扫描，此后每 32 次写入检查一页，最多回收 128 个字段。
+        /// 仅回收全部期限均结束的字段。复用 n 保存最早期限或原有扫描计数，旧版遇到大值时会提前执行安全扫描。
         /// </summary>
         private const string DedupWriteScript = DedupReadScript + """
             local function remember(field, value, expires)
-                local counter = tonumber(redis.call('HGET', bucket, 'n') or '0') + 1
+                local marker = tonumber(redis.call('HGET', bucket, 'n'))
+                local previous = redis.call('PTTL', bucket)
+                if previous == -2 then
+                    redis.call('HSET', bucket, 'n', expires)
+                    marker = expires
+                end
+                if previous < expires - now then redis.call('PEXPIREAT', bucket, expires) end
+                -- n 为未来的最早期限时，分片内没有可回收记录。较短的窗口只前移扫描时间。
+                if marker and marker > now then
+                    if expires < marker then
+                        redis.call('HSET', bucket, field, value, 'n', expires)
+                    else
+                        redis.call('HSET', bucket, field, value)
+                    end
+                    return
+                end
+                local counter = (marker or 0) + 1
                 if counter >= 32 then
                     local cursor = redis.call('HGET', bucket, 'c') or '0'
                     local page = redis.call('HSCAN', bucket, cursor, 'COUNT', 128)
@@ -2045,9 +2066,6 @@ namespace Snet.Redis
                     if #expired > 0 then redis.call('HDEL', bucket, unpack(expired)) end
                     counter = 0
                 end
-                local previous = redis.call('PTTL', bucket)
-                if previous == -2 then redis.call('HSET', bucket, 'n', 0) end
-                if previous < expires - now then redis.call('PEXPIREAT', bucket, expires) end
                 redis.call('HSET', bucket, field, value, 'n', counter)
             end
 
@@ -2066,12 +2084,13 @@ namespace Snet.Redis
                 local old = id .. string.sub(record, 7, 38) .. string.sub(record, 45)
                 redis.call('HSET', bucket, old, string.sub(record, 39, 44))
             end
-            redis.call('HDEL', bucket, id)
-            local expires = now + tonumber(ARGV[4]) * 1000
+            local expires = milliseconds() + tonumber(ARGV[4]) * 1000
             remember(id, struct.pack('>I6', expires) .. ARGV[3], expires)
             local added = redis.pcall('XADD', KEYS[1], '*', 'id', ARGV[1], 'data', ARGV[2])
             if type(added) == 'table' and added.err then
-                redis.call('HDEL', bucket, id)
+                -- HSET 已成功；若 ACL 禁止 HDEL 则写入失效值，避免下次误判为已发布。
+                local undone = redis.pcall('HDEL', bucket, id)
+                if type(undone) == 'table' and undone.err then redis.call('HSET', bucket, id, '') end
                 return added
             end
             return 1
@@ -2082,9 +2101,10 @@ namespace Snet.Redis
         {
             string key = GetStreamKey(item.Topic);
             string id = item.Id.ToString("N");
+            byte[] field = item.Id.ToByteArray();
             var result = await session.Db.ScriptEvaluateAsync(AppendScript,
-                [key, $"{key}:sent:{id}", GetDedupKey(key, item.Id)],
-                [id, item.Payload, SHA256.HashData(item.Payload), session.DedupSeconds, item.Id.ToByteArray()]).ConfigureAwait(false);
+                [key, $"{key}:sent:{id}", GetDedupKey(key, field)],
+                [id, item.Payload, SHA256.HashData(item.Payload), session.DedupSeconds, field]).ConfigureAwait(false);
             if ((long)result < 0)
                 throw new InvalidDataException("消息 ID 已用于其他内容");
         }
@@ -2320,15 +2340,15 @@ namespace Snet.Redis
                                 session.IdleMs, cursor, 32).ConfigureAwait(false);
                             cursor = stale.NextStartId;
                             scanAt = Environment.TickCount64 + (cursor == "0-0" ? Math.Min(1000, session.IdleMs / 2) : 0);
-                            foreach (var entry in stale.ClaimedEntries)
-                                await DeliverStreamAsync(session, topic, key, entry, token).ConfigureAwait(false);
+                            if (stale.ClaimedEntries.Length > 0)
+                                await DeliverBatchAsync(session, topic, key, stale.ClaimedEntries, token).ConfigureAwait(false);
                         }
 
                         token.ThrowIfCancellationRequested();
                         var entries = await session.Db.StreamReadGroupAsync(key, session.Group, session.Consumer, ">", 32).ConfigureAwait(false);
-                        foreach (var entry in entries)
-                            await DeliverStreamAsync(session, topic, key, entry, token).ConfigureAwait(false);
-                        if (entries.Length == 0)
+                        if (entries.Length > 0)
+                            await DeliverBatchAsync(session, topic, key, entries, token).ConfigureAwait(false);
+                        else
                             await Task.Delay(30, token).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (!token.IsCancellationRequested)
@@ -2381,7 +2401,7 @@ namespace Snet.Redis
                     redis.call('DEL', KEYS[2])
                     return 0
                 end
-                local expires = now + tonumber(ARGV[5]) * 1000
+                local expires = milliseconds() + tonumber(ARGV[5]) * 1000
                 local stamp = struct.pack('>I6', expires)
                 local record = redis.call('HGET', bucket, id)
                 if #group <= 20 and matches(record) and live(record, 1) and not live(record, 39) then
@@ -2395,64 +2415,99 @@ namespace Snet.Redis
             return 1
             """;
 
-        /// <summary>只在业务显式确认且回调成功后提交。慢处理自动续期，旧持有者不可撤销新的处理权。</summary>
-        private async Task DeliverStreamAsync(StreamSession session, string topic, string key, StreamEntry entry, CancellationToken token)
+        /// <summary>
+        /// 同一主题保持回调串行。上一条确认发出后立即领取下一条，在执行下一次回调前等待确认结果。
+        /// 任意时刻最多一条确认在途，批次结束、异常和退订均等待收尾，断线时未确认条目由消费组恢复。
+        /// </summary>
+        private async Task DeliverBatchAsync(StreamSession session, string topic, string key, StreamEntry[] entries,
+            CancellationToken token)
         {
-            token.ThrowIfCancellationRequested();
-            if (!Guid.TryParseExact(entry["id"], "N", out var id) || entry["data"].IsNull)
-                throw new InvalidDataException("流中存在不符合消息格式的条目");
-
-            byte[] field = id.ToByteArray();
-            byte[] digest = SHA256.HashData((byte[])entry["data"]!);
-            // 兼容上一版尚未过期的确认键，租约仍独立使用毫秒过期以支持断线接管。
-            byte[] legacy = GetLegacyCompletionKey(key, session.Group, field, digest);
-            RedisKey[] keys = [key, $"{key}:group:{Uri.EscapeDataString(session.Group)}:{id:N}",
-                legacy, GetDedupKey(key, id)];
-            string owner = Guid.NewGuid().ToString("N");
-            var acquired = await session.Db.ScriptEvaluateAsync(AcquireScript, keys,
-                [session.Group, entry.Id, owner, session.IdleMs, field, digest]).ConfigureAwait(false);
-            if ((long)acquired != 1)
-                return;
-
-            token.ThrowIfCancellationRequested();
-            var data = new EventDataResult(true, "收到 Redis Streams 消息", Decode(session.Response, topic, entry["data"]));
-            deliveries[data] = (id, false);
-            bool accepted = false;
+            Task confirmation = Task.CompletedTask;
+            string encodedGroup = Uri.EscapeDataString(session.Group);
             try
             {
-                // 用户回调可能同步调用 Off 或 UnConsume，不占用生命周期锁或阻塞退订。
-                Task callback = Task.Run(() => OnDataEventHandlerAsync(this, data), token);
-                try
+                foreach (var entry in entries)
                 {
-                    while (!callback.IsCompleted)
+                    token.ThrowIfCancellationRequested();
+                    if (!Guid.TryParseExact(entry["id"], "N", out var id) || entry["data"].IsNull)
+                        throw new InvalidDataException("流中存在不符合消息格式的条目");
+
+                    byte[] field = id.ToByteArray();
+                    byte[] digest = SHA256.HashData((byte[])entry["data"]!);
+                    // 兼容上一版尚未过期的确认键，租约仍独立使用毫秒过期以支持断线接管。
+                    byte[] legacy = GetLegacyCompletionKey(key, session.Group, field, digest);
+                    RedisKey[] keys = [key, $"{key}:group:{encodedGroup}:{id:N}",
+                        legacy, GetDedupKey(key, field)];
+                    string owner = Guid.NewGuid().ToString("N");
+                    long started = Environment.TickCount64;
+                    var acquired = await session.Db.ScriptEvaluateAsync(AcquireScript, keys,
+                        [session.Group, entry.Id, owner, session.IdleMs, field, digest]).ConfigureAwait(false);
+                    await confirmation.ConfigureAwait(false);
+                    if ((long)acquired != 1)
+                        continue;
+
+                    // 上次确认在断线时可能重试很久。等待过长必须先校验并续租，不能使用过期的领取结果。
+                    if (Environment.TickCount64 - started >= session.IdleMs / 3)
                     {
-                        try
-                        {
-                            await callback.WaitAsync(TimeSpan.FromMilliseconds(session.IdleMs / 3), token).ConfigureAwait(false);
-                        }
-                        catch (TimeoutException) when (!callback.IsCompleted)
-                        {
-                            var renewed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
-                                [session.Group, entry.Id, owner, "renew", session.IdleMs, field, digest]).ConfigureAwait(false);
-                            if ((long)renewed != 1)
-                                return;
-                        }
+                        var renewed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
+                            [session.Group, entry.Id, owner, "renew", session.IdleMs, field, digest]).ConfigureAwait(false);
+                        if ((long)renewed != 1)
+                            continue;
                     }
-                    await callback.ConfigureAwait(false);
-                    accepted = data.Status && deliveries[data].Accepted;
-                }
-                finally
-                {
-                    if (!callback.IsCompletedSuccessfully)
-                        _ = callback.ContinueWith(t => _ = t.Exception, CancellationToken.None,
-                            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+                    token.ThrowIfCancellationRequested();
+                    var data = new EventDataResult(true, "收到 Redis Streams 消息", Decode(session.Response, topic, entry["data"]));
+                    deliveries[data] = (id, false);
+                    bool accepted = false;
+                    try
+                    {
+                        accepted = await InvokeStreamHandlerAsync(session, data, keys, entry.Id, owner, field, digest, token)
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        deliveries.TryRemove(data, out _);
+                        if (!token.IsCancellationRequested)
+                            confirmation = FinishDeliveryAsync(session, keys, entry.Id, owner, field, digest, accepted, token);
+                    }
                 }
             }
             finally
             {
-                deliveries.TryRemove(data, out _);
-                if (!token.IsCancellationRequested)
-                    await FinishDeliveryAsync(session, keys, entry.Id, owner, field, digest, accepted, token).ConfigureAwait(false);
+                await confirmation.ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>仅显式确认且回调成功才允许提交。长回调续租失败时保留未确认记录，供消费组重新接管。</summary>
+        private async Task<bool> InvokeStreamHandlerAsync(StreamSession session, EventDataResult data, RedisKey[] keys,
+            RedisValue entryId, string owner, byte[] field, byte[] digest, CancellationToken token)
+        {
+            // 用户回调可能同步调用 Off 或 UnConsume，不占用生命周期锁或阻塞退订。
+            Task callback = Task.Run(() => OnDataEventHandlerAsync(this, data), token);
+            try
+            {
+                while (!callback.IsCompleted)
+                {
+                    try
+                    {
+                        await callback.WaitAsync(TimeSpan.FromMilliseconds(session.IdleMs / 3), token).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException) when (!callback.IsCompleted)
+                    {
+                        var renewed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
+                            [session.Group, entryId, owner, "renew", session.IdleMs, field, digest]).ConfigureAwait(false);
+                        if ((long)renewed != 1)
+                            return false;
+                    }
+                }
+                await callback.ConfigureAwait(false);
+                return data.Status && deliveries[data].Accepted;
+            }
+            finally
+            {
+                if (!callback.IsCompletedSuccessfully)
+                    _ = callback.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             }
         }
 
