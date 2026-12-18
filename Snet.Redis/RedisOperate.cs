@@ -1,8 +1,11 @@
-﻿using Snet.Core.extend;
+﻿using Snet.Core.@abstract;
+using Snet.Model.@enum;
 using Snet.Model.data;
 using Snet.Model.@interface;
 using Snet.Utility;
 using StackExchange.Redis;
+using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using static Snet.Redis.RedisData;
@@ -15,11 +18,36 @@ namespace Snet.Redis
     /// - 基于 StackExchange.Redis 实现 Redis 数据库操作<br/>
     /// - 支持 String、List、Hash、SortedSet、Key 五大数据类型<br/>
     /// - 支持发布/订阅消息模式<br/>
+    /// - 实现 IMq，频道按原名精确匹配，不附加 TAG，不受数据库编号隔离<br/>
     /// - 支持同步/异步双模式操作<br/>
     /// - 支持 TAG 前缀自动拼接、模糊查询批量删除
     /// </summary>
-    public class RedisOperate : CoreUnify<RedisOperate, Basics>, IOn, IOff, IStatus, IObject, IDisposable, IAsyncDisposable
+    public class RedisOperate : MqAbstract<RedisOperate, Basics>, IMq, IObject
     {
+        /// <inheritdoc/>
+        protected override string CN => "Redis";
+
+        /// <inheritdoc/>
+        protected override string CD => "通过 Redis Pub/Sub 发布与订阅实时消息";
+
+        /// <summary>供 SNET 扫描插件和读取参数定义使用。</summary>
+        public RedisOperate() { }
+
+        /// <summary>串行化连接和订阅变更。发送与用户回调均不占用此锁。</summary>
+        private readonly SemaphoreSlim lifecycle = new(1, 1);
+
+        /// <summary>以队列对象区分同一频道的新旧订阅，防止旧队列积压消息串入新订阅。</summary>
+        private readonly ConcurrentDictionary<string, ChannelMessageQueue> subscriptions = new(StringComparer.Ordinal);
+
+        /// <summary>保护连接失败后的强制清理，避免误关并发打开的新连接。</summary>
+        private int opening;
+
+        /// <summary>正在关闭时拒绝新的消息操作。</summary>
+        private volatile bool closing;
+
+        /// <summary>释放后不再允许重开。</summary>
+        private volatile bool disposed;
+
         /// <summary>
         /// 有参构造函数
         /// </summary>
@@ -29,7 +57,7 @@ namespace Snet.Redis
         /// <summary>
         /// 连接的Redis对象
         /// </summary>
-        private IConnectionMultiplexer? conn;
+        private volatile IConnectionMultiplexer? conn;
         /// <summary>
         /// 数据库
         /// </summary>
@@ -37,85 +65,144 @@ namespace Snet.Redis
         /// <inheritdoc/>
         public override void Dispose()
         {
-            Off(true);
+            // MqAbstract 负责强制关闭和注销实例。
+            disposed = true;
             base.Dispose();
         }
         /// <inheritdoc/>
         public override async ValueTask DisposeAsync()
         {
-            await OffAsync(true);
-            await base.DisposeAsync();
+            disposed = true;
+            await base.DisposeAsync().ConfigureAwait(false);
         }
         /// <inheritdoc/>
-        public OperateResult On() => OnAsync().GetAwaiter().GetResult();
+        public new OperateResult On() => OnAsync().GetAwaiter().GetResult();
 
         /// <inheritdoc/>
-        public OperateResult Off(bool hardClose = false) => OffAsync(hardClose).GetAwaiter().GetResult();
+        public new OperateResult Off(bool hardClose = false) => OffAsync(hardClose).GetAwaiter().GetResult();
 
         /// <inheritdoc/>
-        public OperateResult GetStatus() => GetStatusAsync().GetAwaiter().GetResult();
+        public new OperateResult GetStatus() => GetStatusAsync().GetAwaiter().GetResult();
 
         /// <inheritdoc/>
         public OperateResult GetBaseObject() => GetBaseObjectAsync().GetAwaiter().GetResult();
 
         /// <inheritdoc/>
-        public async Task<OperateResult> OnAsync(CancellationToken token = default)
+        public override async Task<OperateResult> OnAsync(CancellationToken token = default)
         {
-            await BegOperateAsync(token);
+            await BegOperateAsync(token).ConfigureAwait(false);
+            if (Interlocked.CompareExchange(ref opening, 1, 0) != 0)
+                return await EndOperateAsync(false, "正在连接", token: token).ConfigureAwait(false);
+
             try
             {
-                if ((await GetStatusAsync(token)).GetDetails(out string? message))
+                if ((await GetStatusAsync(token).ConfigureAwait(false)).GetDetails(out string? message))
+                    return await EndOperateAsync(false, message, token: token).ConfigureAwait(false);
+
+                await lifecycle.WaitAsync(token).ConfigureAwait(false);
+                try
                 {
-                    return await EndOperateAsync(false, message, token: token);
+                    if (disposed || conn != null)
+                        return await EndOperateAsync(false, disposed ? "已释放" : "连接正在恢复", token: token).ConfigureAwait(false);
+                    if (basics == null || string.IsNullOrWhiteSpace(basics.SN) ||
+                        string.IsNullOrWhiteSpace(basics.ConnectStr) || !Enum.IsDefined(basics.ResponseType))
+                        return await EndOperateAsync(false, "Redis 实例标识、连接字符串或响应类型无效", token: token).ConfigureAwait(false);
+
+                    token.ThrowIfCancellationRequested();
+                    // SDK 不支持连接取消，等连接返回后再检查，避免遗留无人持有的连接。
+                    var client = await ConnectionMultiplexer.ConnectAsync(basics.ConnectStr).ConfigureAwait(false);
+                    if (token.IsCancellationRequested || disposed || !client.IsConnected)
+                    {
+                        await client.DisposeAsync().ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        return await EndOperateAsync(false, "连接未就绪或实例已释放", token: token).ConfigureAwait(false);
+                    }
+                    // 先取得数据库再对外发布连接，数据库编号无效时也必须释放客户端。
+                    try
+                    {
+                        db = client.GetDatabase(basics.DataBaseID);
+                    }
+                    catch
+                    {
+                        await client.DisposeAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                    conn = client;
+                    AddRegisterEvent();
                 }
-                //连接
-                conn = await ConnectionMultiplexer.ConnectAsync(basics.ConnectStr);
-                //选择数据库
-                db = conn.GetDatabase(basics.DataBaseID);
-                //添加注册事件
-                AddRegisterEvent();
-                return await EndOperateAsync(true, token: token);
+                finally
+                {
+                    lifecycle.Release();
+                }
+                return await EndOperateAsync(true, token: token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return await EndOperateAsync(false, "连接已取消", token: token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                await OffAsync(true, token);
-                return await EndOperateAsync(false, ex.Message, exception: ex, token: token);
+                await OffAsync(true, token).ConfigureAwait(false);
+                return await EndOperateAsync(false, DescribeFailure(ex), token: token).ConfigureAwait(false);
+            }
+            finally
+            {
+                Volatile.Write(ref opening, 0);
             }
         }
+
         /// <inheritdoc/>
-        public async Task<OperateResult> OffAsync(bool hardClose = false, CancellationToken token = default)
+        public override async Task<OperateResult> OffAsync(bool hardClose = false, CancellationToken token = default)
         {
-            await BegOperateAsync(token);
+            await BegOperateAsync(token).ConfigureAwait(false);
             try
             {
-                if (!hardClose)
+                if (!hardClose && !(await GetStatusAsync(token).ConfigureAwait(false)).GetDetails(out string? message))
+                    return await EndOperateAsync(false, message, token: token).ConfigureAwait(false);
+
+                // 强制关闭用于异常回滚和 Dispose，不能被已取消的令牌中断。
+                await lifecycle.WaitAsync(hardClose ? CancellationToken.None : token).ConfigureAwait(false);
+                try
                 {
-                    if (!(await GetStatusAsync(token)).GetDetails(out string? message))
+                    var client = conn;
+                    if (client == null)
+                        return await EndOperateAsync(hardClose, "未连接", token: token).ConfigureAwait(false);
+
+                    closing = true;
+                    conn = null;
+                    db = null;
+                    subscriptions.Clear();
+                    try
                     {
-                        return await EndOperateAsync(false, message, token: token);
+                        await client.CloseAsync(allowCommandsToComplete: !hardClose).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        await client.DisposeAsync().ConfigureAwait(false);
                     }
                 }
-                if (conn != null)
+                finally
                 {
-                    await conn.CloseAsync();
-                    await conn.DisposeAsync();
+                    closing = false;
+                    lifecycle.Release();
                 }
-                conn = null;
-                db = null;
-                return await EndOperateAsync(true, token: token);
+                return await EndOperateAsync(true, token: token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                return await EndOperateAsync(false, ex.Message, exception: ex, token: token);
+                return await EndOperateAsync(false, DescribeFailure(ex), token: token).ConfigureAwait(false);
             }
         }
+
         /// <inheritdoc/>
-        public async Task<OperateResult> GetStatusAsync(CancellationToken token = default)
+        public override async Task<OperateResult> GetStatusAsync(CancellationToken token = default)
         {
             await BegOperateAsync(token);
             try
             {
-                if (conn == null || !conn.IsConnected)
+                if (closing || disposed)
+                    return await EndOperateAsync(false, closing ? "关闭中" : "已释放", logOutput: false, token: token).ConfigureAwait(false);
+                if (conn?.IsConnected != true)
                 {
                     return await EndOperateAsync(false, "未连接", logOutput: false, token: token);
                 }
@@ -144,7 +231,7 @@ namespace Snet.Redis
         /// </summary>
         private void AddRegisterEvent()
         {
-            if (GetStatus().Status)
+            if (GetStatus().Status && conn != null)
             {
                 conn.ConnectionRestored += Conn_ConnectionRestored;
                 conn.ConnectionFailed += Conn_ConnectionFailed;
@@ -1620,6 +1707,191 @@ namespace Snet.Redis
         }
 
         #endregion Key 操作
+
+        #region IMq 消息传输
+
+        /// <inheritdoc/>
+        /// <remarks>文本默认按 UTF-8 编码。编码失败或取消时仍返回统一操作结果。</remarks>
+        public override Task<OperateResult> ProduceAsync(string topic, string content, Encoding? encoding = null, CancellationToken token = default)
+        {
+            byte[] payload;
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                payload = (encoding ?? Encoding.UTF8).GetBytes(content);
+            }
+            catch (Exception ex)
+            {
+                BegOperate();
+                return EndOperateAsync(false, DescribeFailure(ex), token: token);
+            }
+            return ProduceAsync(topic, payload, token);
+        }
+
+        /// <inheritdoc/>
+        /// <remarks>
+        /// 成功时 ResultData 为 Redis 返回的订阅者数量（long）。零表示当前没有订阅者。
+        /// 发布不持久化，返回值不代表消费端已完成业务处理。
+        /// </remarks>
+        public override async Task<OperateResult> ProduceAsync(string topic, byte[] content, CancellationToken token = default)
+        {
+            await BegOperateAsync(token).ConfigureAwait(false);
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                var client = conn;
+                if (!(await GetStatusAsync(token).ConfigureAwait(false)).GetDetails(out string? message) || client == null)
+                    return await EndOperateAsync(false, message, token: token).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(topic) || content == null)
+                    return await EndOperateAsync(false, "主题无效或消息为 null", token: token).ConfigureAwait(false);
+
+                // 不使用 FireAndForget。命令发出后等待实际结果，避免取消引发重复投递。
+                long count = await client.GetSubscriber().PublishAsync(RedisChannel.Literal(topic), content).ConfigureAwait(false);
+                return await EndOperateAsync(true, resultData: count, token: token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                return await EndOperateAsync(false, DescribeFailure(ex), token: token).ConfigureAwait(false);
+            }
+        }
+
+        /// <inheritdoc/>
+        /// <remarks>
+        /// 每个频道独立排队，同一频道按接收顺序等待事件处理完成。重复订阅返回失败。
+        /// 消费端应及时处理消息，避免积压。断线期间 Redis 不会补发消息。
+        /// </remarks>
+        public override async Task<OperateResult> ConsumeAsync(string topic, CancellationToken token = default)
+        {
+            await BegOperateAsync(token).ConfigureAwait(false);
+            try
+            {
+                var client = conn;
+                if (!(await GetStatusAsync(token).ConfigureAwait(false)).GetDetails(out string? message) || client == null)
+                    return await EndOperateAsync(false, message, token: token).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(topic))
+                    return await EndOperateAsync(false, "主题不能为空", token: token).ConfigureAwait(false);
+
+                await lifecycle.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (client != conn || disposed || !client.IsConnected)
+                        return await EndOperateAsync(false, "连接已变化", token: token).ConfigureAwait(false);
+                    if (subscriptions.ContainsKey(topic))
+                        return await EndOperateAsync(false, "此主题已订阅", token: token).ConfigureAwait(false);
+
+                    var subscriber = client.GetSubscriber();
+                    var channel = RedisChannel.Literal(topic);
+                    ChannelMessageQueue? queue = null;
+                    try
+                    {
+                        queue = await subscriber.SubscribeAsync(channel).ConfigureAwait(false);
+                        subscriptions[topic] = queue;
+                        queue.OnMessage(item => DispatchAsync(topic, queue, item.Message));
+                    }
+                    catch
+                    {
+                        // 只撤销本次队列，不能按频道清空旧 Subscribe 注册的处理器。
+                        subscriptions.TryRemove(topic, out _);
+                        if (queue != null)
+                            await queue.UnsubscribeAsync().ConfigureAwait(false);
+                        throw;
+                    }
+                }
+                finally
+                {
+                    lifecycle.Release();
+                }
+                return await EndOperateAsync(true, token: token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                return await EndOperateAsync(false, DescribeFailure(ex), token: token).ConfigureAwait(false);
+            }
+        }
+
+        /// <inheritdoc/>
+        /// <remarks>仅移除指定频道的 IMq 队列，不影响原 Subscribe 接口注册的回调。</remarks>
+        public override async Task<OperateResult> UnConsumeAsync(string topic, CancellationToken token = default)
+        {
+            await BegOperateAsync(token).ConfigureAwait(false);
+            try
+            {
+                var client = conn;
+                if (!(await GetStatusAsync(token).ConfigureAwait(false)).GetDetails(out string? message) || client == null)
+                    return await EndOperateAsync(false, message, token: token).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(topic))
+                    return await EndOperateAsync(false, "主题不能为空", token: token).ConfigureAwait(false);
+
+                await lifecycle.WaitAsync(token).ConfigureAwait(false);
+                try
+                {
+                    if (client != conn || disposed || !client.IsConnected)
+                        return await EndOperateAsync(false, "连接已变化", token: token).ConfigureAwait(false);
+                    if (!subscriptions.TryGetValue(topic, out var queue))
+                        return await EndOperateAsync(false, "此主题不存在", token: token).ConfigureAwait(false);
+
+                    await queue.UnsubscribeAsync().ConfigureAwait(false);
+                    subscriptions.TryRemove(topic, out _);
+                }
+                finally
+                {
+                    lifecycle.Release();
+                }
+                return await EndOperateAsync(true, token: token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                return await EndOperateAsync(false, DescribeFailure(ex), token: token).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// 在频道队列中顺序分发消息。已进入用户处理器的回调允许自行完成，退订后忽略排队消息。
+        /// </summary>
+        /// <param name="topic">原始频道名称。</param>
+        /// <param name="queue">本次订阅对应的队列。</param>
+        /// <param name="value">Redis 原始消息，不对二进制内容做文本转换。</param>
+        private async Task DispatchAsync(string topic, ChannelMessageQueue queue, RedisValue value)
+        {
+            if (disposed || closing || !subscriptions.TryGetValue(topic, out var active) || active != queue)
+                return;
+
+            try
+            {
+                object data = basics.ResponseType switch
+                {
+                    ResponseType.Bytes => (byte[]?)value ?? Array.Empty<byte>(),
+                    ResponseType.Content => value.ToString(),
+                    ResponseType.ContentWithTopic => new ResponseModel(topic, value.ToString()),
+                    _ => throw new InvalidOperationException("不支持的响应类型")
+                };
+                await OnDataEventHandlerAsync(this, new EventDataResult(true, "收到 Redis 消息", data)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    await OnInfoEventHandlerAsync(this, new EventInfoResult(false, DescribeFailure(ex))).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // 信息事件由外部注册，其异常不能中断后续消息处理。
+                }
+            }
+        }
+
+        /// <summary>仅输出错误类别，避免连接字符串、消息或服务器返回的敏感内容进入日志。</summary>
+        /// <param name="exception">操作或事件处理异常。</param>
+        /// <returns>可用于统一操作结果和信息事件的诊断文本。</returns>
+        private static string DescribeFailure(Exception exception) => exception switch
+        {
+            OperationCanceledException => "操作已取消",
+            RedisConnectionException error => $"Redis 连接异常（{error.FailureType}）",
+            TimeoutException => "Redis 操作超时",
+            _ => $"Redis 操作异常（{exception.GetType().Name}）"
+        };
+
+        #endregion IMq 消息传输
 
         #region 发布订阅 操作
         /// <summary>
