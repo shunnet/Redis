@@ -1,6 +1,6 @@
 ﻿using Snet.Core.@abstract;
-using Snet.Model.@enum;
 using Snet.Model.data;
+using Snet.Model.@enum;
 using Snet.Model.@interface;
 using Snet.Utility;
 using StackExchange.Redis;
@@ -75,15 +75,6 @@ namespace Snet.Redis
             disposed = true;
             await base.DisposeAsync().ConfigureAwait(false);
         }
-        /// <inheritdoc/>
-        public new OperateResult On() => OnAsync().GetAwaiter().GetResult();
-
-        /// <inheritdoc/>
-        public new OperateResult Off(bool hardClose = false) => OffAsync(hardClose).GetAwaiter().GetResult();
-
-        /// <inheritdoc/>
-        public new OperateResult GetStatus() => GetStatusAsync().GetAwaiter().GetResult();
-
         /// <inheritdoc/>
         public OperateResult GetBaseObject() => GetBaseObjectAsync().GetAwaiter().GetResult();
 
