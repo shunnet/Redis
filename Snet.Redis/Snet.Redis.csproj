@@ -7,7 +7,7 @@
     <Authors>Shun</Authors>
     <Product>Extend</Product>
     <GenerateDocumentationFile>True</GenerateDocumentationFile>
-    <Description>扩展工具：Redis（非关系型内存数据库，用于数据快速出站入站存储）</Description>
+    <Description>传输协议：Redis（非关系型内存数据库，用于数据快速出站入站存储，支持数据的生产与消费）</Description>
     <PackageProjectUrl>https://snet.cn</PackageProjectUrl>
     <PackageIcon>icon.png</PackageIcon>
     <AuthorsName>Shun</AuthorsName>
