@@ -1,8 +1,8 @@
-﻿using System.ComponentModel;
-using Snet.Model.attribute;
+﻿using Snet.Model.attribute;
 using Snet.Model.data;
 using Snet.Model.@enum;
 using Snet.Utility;
+using System.ComponentModel;
 using System.Text.Json.Serialization;
 
 namespace Snet.Redis
@@ -66,7 +66,6 @@ namespace Snet.Redis
             public ResponseType ResponseType { get; set; } = ResponseType.Content;
 
             /// <summary>默认保留原有实时模式。传输参数变更须关闭并重新打开实例。</summary>
-            [Category("消息传输")]
             [Description("IMq 传输方式")]
             [Display(true, true, true, ParamModel.dataCate.select)]
             public RedisTransportMode TransportMode { get; set; } = RedisTransportMode.PubSub;

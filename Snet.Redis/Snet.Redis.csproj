@@ -23,6 +23,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\Shunnet\Snet\Snet.Core\Snet.Core.csproj" />
-    <PackageReference Include="StackExchange.Redis" Version="3.5.15" />
+    <PackageReference Include="StackExchange.Redis" Version="3.6.0" />
   </ItemGroup>
 </Project>
