@@ -160,7 +160,7 @@ namespace Snet.Redis
 
                     if (!Enum.IsDefined(options.TransportMode) || (options.TransportMode == RedisTransportMode.Streams &&
                         (string.IsNullOrWhiteSpace(options.StreamGroup) || options.StreamClaimIdleMs < 1000 ||
-                         options.StreamLeaseProtectionMs < 1000 || options.StreamTakeoverGraceMs < 0 ||
+                         options.StreamLeaseProtectionMs < 1000 || options.StreamTakeoverGraceMs < 0 || options.StreamCallbackGuardMs < 0 ||
                          options.StreamDedupSeconds < 1 || options.StreamOutboxCapacity < 1 ||
                          options.StreamMaxLength < 0 || options.StreamRetentionSeconds < 0 || options.StreamCleanupIntervalSeconds < 1)))
                         return await EndOperateAsync(false, "Streams 消费组、接管间隔、租约、去重窗口、待发容量或保留策略无效", token: token).ConfigureAwait(false);
@@ -261,8 +261,7 @@ namespace Snet.Redis
                             // 释放前允许在途的离线写入完成；超时后禁止旧调用向新会话追加文件。
                             if (session is { } active)
                             {
-                                lock (active.Lease)
-                                    active.Lease.Dispose();
+                                CloseOutboxLease(active);
                             }
                             try
                             {
@@ -1950,14 +1949,20 @@ namespace Snet.Redis
 
         /// <summary>一次打开期间的不可变路由配置及专属资源，避免热更新或重开导致消息跨库。</summary>
         private readonly record struct StreamSession(
-            IDatabase Db, string Group, string Consumer, int IdleMs, int LeaseMs, int GraceMs, int DedupSeconds,
+            IDatabase Db, string Group, string Consumer, int IdleMs, int LeaseMs, int GraceMs, int GuardMs, int DedupSeconds,
             ResponseType Response,
             int MaxLength, int RetentionSeconds, int CleanupSeconds,
             FileStream Lease, ConcurrentQueue<string> Pending, SemaphoreSlim Slots, CancellationTokenSource Stop,
-            List<PendingWrite> Writes)
+            List<PendingWrite> Writes, string OwnerPrefix)
         {
-            /// <summary>同一所有权键覆盖处理期和退出宽限期。采用长整型，避免两个毫秒配置相加溢出。</summary>
-            public long OwnerTtlMs => (long)LeaseMs + GraceMs;
+            /// <summary>两个只允许退出的阶段均不赋予处理权。先转换为长整型，避免毫秒数相加溢出。</summary>
+            public long ExitMs => (long)GraceMs + GuardMs;
+
+            /// <summary>原令牌在 Redis 上的最长存活时间，额外保护不会重新计时。</summary>
+            public long OwnerTtlMs => LeaseMs + ExitMs;
+
+            /// <summary>仅归单个订阅循环所有。按条目 ID 保存复查时间、业务 ID 和原文摘要，不保存正文。</summary>
+            public Dictionary<RedisValue, (long At, RedisValue Name, byte[] Digest)>? Rechecks { get; init; }
 
             /// <summary>
             /// 限制每个会话同时刷盘的数量。磁盘繁忙时让其余发布异步等待，避免同步刷盘和文件改名
@@ -2072,6 +2077,70 @@ namespace Snet.Redis
             return StreamPrefix + Uri.EscapeDataString(topic) + "}";
         }
 
+        /// <summary>
+        /// 在已有的独占锁文件中记录本次打开的随机标识。只有能独占打开相同目录中的同一标识，
+        /// 才能证明旧会话已关闭。未知格式的锁文件保留原样，缺少证据时使用正常宽限时间。
+        /// </summary>
+        private static string CreateOwnerPrefix(FileStream lease, Basics options)
+        {
+            string directory = Path.GetFileName(Path.GetDirectoryName(lease.Name))!;
+            string nonce = Guid.NewGuid().ToString("N");
+            ReadOnlySpan<byte> header = "Snet.Redis/1 "u8;
+            Span<byte> stamp = stackalloc byte[header.Length + 32];
+            if (lease.Length == 0 || (lease.Length == stamp.Length && lease.Read(stamp) == stamp.Length &&
+                stamp.StartsWith(header)))
+            {
+                header.CopyTo(stamp);
+                Encoding.ASCII.GetBytes(nonce, stamp[header.Length..]);
+                lease.Position = 0;
+                lease.Write(stamp);
+                lease.Flush();
+            }
+            else
+            {
+                directory = "-";
+            }
+            // 使用持有者自己的参数，避免同组滚动更新期间按竞争者的宽限期错误接管。
+            return FormattableString.Invariant($"v1:{options.StreamTakeoverGraceMs}:{options.StreamCallbackGuardMs}:{directory}:{nonce}:");
+        }
+
+        /// <summary>
+        /// 主动关闭时撤销会话戳，不能把仍可能有旧回调在执行的正常关闭当作进程崩溃。
+        /// 锁文件由会话独占，必须在释放句柄前完成清理，不触碰无法识别的旧文件。
+        /// </summary>
+        private static void CloseOutboxLease(StreamSession session)
+        {
+            lock (session.Lease)
+            {
+                using var lease = session.Lease;
+                if (!session.OwnerPrefix.Contains(":-:", StringComparison.Ordinal))
+                    lease.SetLength(0);
+            }
+        }
+
+        /// <summary>
+        /// 路径只使用本地待发根目录和已验证的固定长度目录摘要。不存在、访问冲突、无权限或
+        /// 会话已换代均不能证明原持有者已退出。只用于逻辑租期结束后的快速接管。
+        /// </summary>
+        private static bool HasClosedSession(StreamSession session, string directory, string nonce)
+        {
+            if (directory.Length != 64 || !directory.All(char.IsAsciiHexDigit) || !Guid.TryParseExact(nonce, "N", out _))
+                return false;
+            try
+            {
+                string root = Path.GetDirectoryName(Path.GetDirectoryName(session.Lease.Name)!)!;
+                string path = Path.Combine(root, directory, "owner.lock");
+                using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None);
+                Span<byte> stamp = stackalloc byte[45];
+                return file.Length == stamp.Length && file.Read(stamp) == stamp.Length &&
+                    stamp.SequenceEqual(Encoding.ASCII.GetBytes("Snet.Redis/1 " + nonce));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                return false;
+            }
+        }
+
         /// <summary>打开实例独占的待发目录，恢复上次已提交但尚未收到服务器确认的记录。</summary>
         private static StreamSession OpenStreams(IDatabase db, Basics options)
         {
@@ -2091,9 +2160,11 @@ namespace Snet.Redis
                     throw new InvalidOperationException("待发消息数量超过当前容量");
                 return new StreamSession(db, options.StreamGroup, options.SN, options.StreamClaimIdleMs,
                     Math.Max(options.StreamClaimIdleMs, options.StreamLeaseProtectionMs),
-                    options.StreamTakeoverGraceMs, options.StreamDedupSeconds, options.ResponseType, options.StreamMaxLength,
+                    options.StreamTakeoverGraceMs, options.StreamCallbackGuardMs, options.StreamDedupSeconds,
+                    options.ResponseType, options.StreamMaxLength,
                     options.StreamRetentionSeconds, options.StreamCleanupIntervalSeconds, lease, new(files),
-                    new(options.StreamOutboxCapacity - files.Length, options.StreamOutboxCapacity), new(), new());
+                    new(options.StreamOutboxCapacity - files.Length, options.StreamOutboxCapacity), new(), new(),
+                    CreateOwnerPrefix(lease, options));
             }
             catch
             {
@@ -2732,6 +2803,8 @@ namespace Snet.Redis
         {
             string key = GetStreamKey(topic);
             RedisValue cursor = "0-0";
+            // XAUTOCLAIM 即使没有领取到处理权也会重置空闲计时。订阅间不共享复查队列。
+            session = session with { Rechecks = new() };
             long scanAt = 0;
             long trimAt = session.MaxLength > 0 || session.RetentionSeconds > 0 ? 0 : long.MaxValue;
             bool ensureGroup = false;
@@ -2753,6 +2826,8 @@ namespace Snet.Redis
                         }
                         if (Environment.TickCount64 >= trimAt)
                             trimAt = await TrimStreamAsync(session, key, token).ConfigureAwait(false);
+                        if (session.Rechecks.Count != 0)
+                            await RecheckOwnersAsync(session, topic, key, token).ConfigureAwait(false);
                         if (Environment.TickCount64 >= scanAt)
                         {
                             var stale = await session.Db.StreamAutoClaimAsync(key, session.Group, session.Consumer,
@@ -2766,7 +2841,7 @@ namespace Snet.Redis
                         token.ThrowIfCancellationRequested();
                         var entries = await session.Db.StreamReadGroupAsync(key, session.Group, session.Consumer, ">", 32).ConfigureAwait(false);
                         if (entries.Length > 0)
-                            await DeliverBatchAsync(session, topic, key, entries, token).ConfigureAwait(false);
+                            await DeliverBatchAsync(session with { Rechecks = null }, topic, key, entries, token).ConfigureAwait(false);
                         else
                             await Task.Delay(30, token).ConfigureAwait(false);
                     }
@@ -2826,7 +2901,13 @@ namespace Snet.Redis
                 return 0
             end
             local owner = redis.call('GET', KEYS[2])
-            if owner and owner ~= 'done' then return 0 end
+            if owner and owner ~= 'done' then
+                local ttl = redis.call('PTTL', KEYS[2])
+                if ttl < 0 or #owner > 192 then return 0 end
+                if #ARGV == 8 then return {owner, ttl} end
+                -- 接管决策在客户端完成，提交前必须再次核对原令牌和服务器剩余时间。
+                if owner ~= ARGV[5] or ttl > tonumber(ARGV[6]) then return 0 end
+            end
             redis.call('SET', KEYS[2], ARGV[3], 'PX', ARGV[4])
             return 1
             """;
@@ -2838,12 +2919,20 @@ namespace Snet.Redis
         /// </summary>
         private const string ConfirmScript = DedupWriteScript + CompletionScript + CurrentEntryScript + """
             local owner = redis.call('GET', KEYS[2])
+            if owner and string.sub(owner, 1, 1) == '!' and (ARGV[4] == 'retry' or ARGV[4] == 'retire') then
+                owner = string.match(owner, '^!%d+:(.+)$')
+            end
             if owner ~= ARGV[3] then
                 if ARGV[4] == 'ack' and completed() then return 1 end
                 return 0
             end
             if ARGV[4] == 'retry' then
                 redis.call('DEL', KEYS[2])
+            elseif ARGV[4] == 'retire' then
+                -- 只更新退出信号。剩余时间来自 Redis，保留原过期时间，不恢复处理权。
+                local ttl = redis.call('PTTL', KEYS[2])
+                if ttl < 0 or not current() then return 0 end
+                redis.call('SET', KEYS[2], '!' .. ttl .. ':' .. owner, 'KEEPTTL')
             elseif redis.call('PTTL', KEYS[2]) <= tonumber(ARGV[6]) or not current() then
                 if ARGV[4] == 'ack' then redis.call('DEL', KEYS[2]) end
                 return 0
@@ -2890,8 +2979,131 @@ namespace Snet.Redis
         private static Task<RedisResult> ConfirmCommandAsync(StreamSession session, StreamReceipt receipt, string action)
             => session.Db.ScriptEvaluateAsync(ConfirmScript, receipt.Keys,
                 [session.Group, receipt.EntryId, receipt.Owner, action, action == "renew" ? session.OwnerTtlMs : session.DedupSeconds,
-                    session.GraceMs,
+                    session.ExitMs,
                     receipt.Name, receipt.Payload, receipt.Field, receipt.Digest]);
+
+        /// <summary>
+        /// 仅复查已满足空闲条件且被其他令牌阻挡的条目。原文重新读取，领取时仍由脚本核对待确认状态。
+        /// 每次最多复查八条，避免大量长回调阻塞读取新消息。断线或复查失败后仍由消费组扫描恢复。
+        /// </summary>
+        private async Task RecheckOwnersAsync(StreamSession session, string topic, string key, CancellationToken token)
+        {
+            var rechecks = session.Rechecks!;
+            long now = Environment.TickCount64;
+            List<RedisValue>? due = null;
+            foreach (var pair in rechecks)
+            {
+                if (pair.Value.At > now)
+                    continue;
+                (due ??= new(8)).Add(pair.Key);
+                if (due.Count == 8)
+                    break;
+            }
+            if (due == null)
+                return;
+            foreach (var entry in due)
+            {
+                token.ThrowIfCancellationRequested();
+                var expected = rechecks[entry];
+                rechecks.Remove(entry);
+                var row = await session.Db.StreamRangeAsync(key, entry, entry, 1).ConfigureAwait(false);
+                // 同名流重建后可能复用条目 ID。新消息必须经过它自己的首次投递和空闲判定。
+                if (row.Length == 0 || row[0]["id"] != expected.Name || row[0]["data"].IsNull ||
+                    !SHA256.HashData((byte[])row[0]["data"]!).AsSpan().SequenceEqual(expected.Digest))
+                    continue;
+                await DeliverBatchAsync(session, topic, key, row, token).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>命名对象仅表示本机存在活动回调。既不获取互斥锁所有权，也不跨异步线程释放互斥锁。</summary>
+        private const string CallbackPrefix = "Snet.Redis.Callback.";
+
+        /// <summary>仅接受本插件生成的随机标识。无法访问本机对象时保守等待保护上限。</summary>
+        private static bool HasActiveCallback(string id)
+        {
+            try
+            {
+                if (!Mutex.TryOpenExisting(CallbackPrefix + id, out var marker))
+                    return false;
+                marker.Dispose();
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
+            {
+                return true;
+            }
+            catch (PlatformNotSupportedException)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 竞争者不能通过本地时钟判定租约到期。原会话确已关闭且没有活动回调时，可在处理租期结束后
+        /// 跳过剩余宽限。跨主机缺少本地证据时保留原有宽限，仍在执行的回调还可主动报告退出状态。
+        /// 最终以同一脚本再次核实旧令牌、剩余时间和原始消息，新持有者不会被迟到的复查覆盖。
+        /// </summary>
+        private static async Task<bool> TryTakeOverAsync(StreamSession session, StreamReceipt receipt, string owner,
+            long ttl, CancellationToken token)
+        {
+            // 最多保留 256 个条目 ID。复查丢失、进程退出或队列已满时由正常 XAUTOCLAIM 兜底。
+            void Recheck(long remaining)
+            {
+                if (remaining < session.IdleMs && session.Rechecks is { Count: < 256 } pending)
+                    pending[receipt.EntryId] = (Environment.TickCount64 + Math.Max(250, remaining), receipt.Name, receipt.Digest);
+            }
+
+            string original = owner;
+            if (owner.StartsWith('!'))
+            {
+                int separator = owner.IndexOf(':');
+                // 只信任最近三秒的退出信号。旧进程报告后崩溃时，不必再等完额外保护期。
+                if (separator <= 1 || !long.TryParse(owner.AsSpan(1, separator - 1), out long reported) ||
+                    reported < ttl || reported - ttl < 3000)
+                {
+                    Recheck(Math.Min(ttl, 750));
+                    return false;
+                }
+                original = owner[(separator + 1)..];
+            }
+            string[] fields = original.Split(':');
+            if (fields.Length != 6 || fields[0] != "v1" ||
+                !int.TryParse(fields[1], out int grace) || grace < 0 ||
+                !int.TryParse(fields[2], out int guard) || guard < 0 ||
+                !Guid.TryParseExact(fields[5], "N", out _))
+            {
+                // 旧版本的令牌没有阶段信息，只能等待它本身到期。
+                Recheck(ttl);
+                return false;
+            }
+            long exitMs = (long)grace + guard;
+            if (ttl > exitMs)
+            {
+                Recheck(ttl - exitMs);
+                return false;
+            }
+
+            if (HasActiveCallback(fields[5]))
+            {
+                Recheck(Math.Min(ttl, 750));
+                return false;
+            }
+            long allowed = guard;
+            if (ttl > guard)
+            {
+                if (!HasClosedSession(session, fields[3], fields[4]) || HasActiveCallback(fields[5]))
+                {
+                    Recheck(Math.Min(ttl - guard, 1000));
+                    return false;
+                }
+                allowed = exitMs;
+            }
+            token.ThrowIfCancellationRequested();
+            var result = await session.Db.ScriptEvaluateAsync(AcquireScript, receipt.Keys,
+                [session.Group, receipt.EntryId, receipt.Owner, session.OwnerTtlMs, owner, allowed,
+                    receipt.Name, receipt.Payload, receipt.Field, receipt.Digest]).ConfigureAwait(false);
+            return (long)result == 1;
+        }
 
         /// <summary>
         /// 同一主题串行回调。正常情况下合并上一条确认和下一条领取，出错时使用原令牌独立复核。
@@ -2907,6 +3119,7 @@ namespace Snet.Redis
                 foreach (var entry in entries)
                 {
                     token.ThrowIfCancellationRequested();
+                    session.Rechecks?.Remove(entry.Id);
                     RedisValue name = entry["id"];
                     if (!Guid.TryParseExact(name, "N", out var id) || id == Guid.Empty || entry["data"].IsNull)
                     {
@@ -2925,7 +3138,7 @@ namespace Snet.Redis
                     byte[] digest = SHA256.HashData(payload);
                     byte[] legacy = GetLegacyCompletionKey(key, session.Group, field, digest);
                     RedisKey[] keys = [key, $"{key}:group:{encodedGroup}:{id:N}", legacy, GetDedupKey(key, field)];
-                    string owner = Guid.NewGuid().ToString("N");
+                    string owner = session.OwnerPrefix + Guid.NewGuid().ToString("N");
                     var receipt = new StreamReceipt(keys, entry.Id, owner, name, payload, field, digest);
                     long started = Environment.TickCount64;
                     RedisResult acquired;
@@ -2936,9 +3149,9 @@ namespace Snet.Redis
                             [key, previous.Keys[1], previous.Keys[2], previous.Keys[3], keys[1], keys[2], keys[3]],
                             [session.Group, previous.EntryId, previous.Owner, session.DedupSeconds, previous.Name,
                                 previous.Payload, previous.Field, previous.Digest, entry.Id, owner, session.OwnerTtlMs,
-                                name, payload, field, digest, session.GraceMs]).ConfigureAwait(false);
+                                name, payload, field, digest, session.ExitMs]).ConfigureAwait(false);
                         pending = null;
-                        if ((long)acquired < 0)
+                        if (acquired.Resp2Type == ResultType.Integer && (long)acquired < 0)
                             throw new InvalidOperationException("消息处理权已过期");
                     }
                     else
@@ -2946,7 +3159,15 @@ namespace Snet.Redis
                         acquired = await session.Db.ScriptEvaluateAsync(AcquireScript, keys,
                             [session.Group, entry.Id, owner, session.OwnerTtlMs, name, payload, field, digest]).ConfigureAwait(false);
                     }
-                    if ((long)acquired != 1)
+                    if (acquired.Resp2Type != ResultType.Integer)
+                    {
+                        var occupied = (RedisResult[])acquired!;
+                        started = Environment.TickCount64;
+                        if (!await TryTakeOverAsync(session, receipt, (string)occupied![0]!, (long)occupied[1], token)
+                            .ConfigureAwait(false))
+                            continue;
+                    }
+                    else if ((long)acquired != 1)
                         continue;
 
                     // 以发出命令的时间作为本地期限起点，不能把网络等待时间算作剩余租期。
@@ -3015,10 +3236,32 @@ namespace Snet.Redis
         /// 退订不等待用户回调，避免回调内关闭实例形成死锁。原处理器退出后仅释放本次租约，
         /// 不允许迟到的确认。若已关闭或执行失败，Redis 自行到期后可接管。
         /// </summary>
-        private static async Task ReleaseAfterCallbackAsync(Task callback, StreamSession session, StreamReceipt receipt)
+        private static async Task ReleaseAfterCallbackAsync(Task callback, StreamSession session, StreamReceipt receipt,
+            long deadline = 0)
         {
             try
             {
+                // 保护到期后不能让一直未返回的业务任务持有旧会话、连接与消息原文。
+                if (!callback.IsCompleted)
+                {
+                    long until = deadline + session.ExitMs + Math.Min(1000, session.LeaseMs / 10);
+                    while (!callback.IsCompleted)
+                    {
+                        long remaining = until - Environment.TickCount64;
+                        if (remaining <= 0)
+                        {
+                            _ = callback.ContinueWith(static t => { _ = t.Exception; }, CancellationToken.None,
+                                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                                TaskScheduler.Default);
+                            return;
+                        }
+                        try
+                        {
+                            await callback.WaitAsync(TimeSpan.FromMilliseconds(Math.Min(remaining, int.MaxValue))).ConfigureAwait(false);
+                        }
+                        catch (TimeoutException) when (!callback.IsCompleted) { }
+                    }
+                }
                 await callback.ConfigureAwait(false);
             }
             catch (Exception)
@@ -3037,6 +3280,72 @@ namespace Snet.Redis
         }
 
         /// <summary>
+        /// 仅在已撤销的回调尚未返回时登记本机标记，不给正常收发引入文件或内核对象操作。
+        /// 标记跟随回调而非订阅存活。断线恢复后也可向 Redis 报告尚在退出，禁止恢复确认资格。
+        /// 观察任务与原订阅解耦，退订不等待用户代码；Redis 原有绝对过期时间始终是接管上限。
+        /// </summary>
+        private static async Task GuardCallbackAsync(Task callback, StreamSession session, StreamReceipt receipt,
+            long deadline, CancellationToken token)
+        {
+            Mutex? marker = null;
+            try
+            {
+                try
+                {
+                    marker = new Mutex(false, CallbackPrefix + receipt.Owner[^32..]);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+                    WaitHandleCannotBeOpenedException or PlatformNotSupportedException)
+                {
+                    // 平台不支持或无法访问命名对象时仍可使用 Redis 退出标记。
+                }
+
+                long until = deadline + session.ExitMs + Math.Min(1000, session.LeaseMs / 10);
+                bool report = session.GuardMs > 0;
+                while (!callback.IsCompleted)
+                {
+                    long remaining = until - Environment.TickCount64;
+                    if (remaining <= 0)
+                        return;
+                    int delay = 250;
+                    if (report)
+                    {
+                        try
+                        {
+                            if (session.Db.Multiplexer.IsConnected)
+                            {
+                                var result = await ConfirmCommandAsync(session, receipt, "retire").ConfigureAwait(false);
+                                report = (long)result == 1;
+                                delay = 1000;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            // 上报失败不应撤销本机保护。仅在暂态错误后重试。
+                            report = IsTransient(ex);
+                        }
+                        if (token.IsCancellationRequested)
+                            report = false;
+                    }
+                    try
+                    {
+                        await callback.WaitAsync(TimeSpan.FromMilliseconds(Math.Min(remaining, report ? delay : int.MaxValue)))
+                            .ConfigureAwait(false);
+                    }
+                    catch (TimeoutException) when (!callback.IsCompleted) { }
+                }
+            }
+            catch (Exception)
+            {
+                // 消费循环或退订收尾负责观察原回调。观察任务没有确认和释放租约的权限。
+            }
+            finally
+            {
+                marker?.Dispose();
+            }
+        }
+
+        /// <summary>
         /// 临时断线不等于处理权丢失。期限内复用原令牌续租，已完成回调交给提交脚本最终核实。
         /// 一旦确认失权或本地保护期耗尽，先撤销登记资格，再等待原回调，禁止同一订阅重叠执行。
         /// </summary>
@@ -3049,6 +3358,18 @@ namespace Snet.Redis
             int interval = session.IdleMs / 3;
             int delay = interval;
             bool accepted = false;
+            bool guarded = false;
+            // 取消、续租错误和业务异常可能先后触发，单个令牌只创建一个退出观察任务。
+            void Retire()
+            {
+                RevokeDelivery(data);
+                if (!guarded && !callback.IsCompleted && session.ExitMs > 0)
+                {
+                    guarded = true;
+                    _ = GuardCallbackAsync(callback, session, receipt, deadline, token);
+                }
+            }
+
             try
             {
                 while (!callback.IsCompleted)
@@ -3091,7 +3412,7 @@ namespace Snet.Redis
                             }
                             if ((long)renewed != 1 || Environment.TickCount64 >= deadline)
                             {
-                                RevokeDelivery(data);
+                                Retire();
                                 break;
                             }
                             deadline = GetDeliveryDeadline(session, started);
@@ -3106,7 +3427,7 @@ namespace Snet.Redis
                 }
                 if (!callback.IsCompleted)
                 {
-                    RevokeDelivery(data);
+                    Retire();
                     await callback.WaitAsync(token).ConfigureAwait(false);
                     return false;
                 }
@@ -3119,7 +3440,7 @@ namespace Snet.Redis
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
             {
-                RevokeDelivery(data);
+                Retire();
                 await ReportStreamErrorAsync(ex, token).ConfigureAwait(false);
                 // 非暂态续租错误同样不允许丢下仍在执行的回调。
                 try
@@ -3136,11 +3457,11 @@ namespace Snet.Redis
             {
                 if (!accepted && token.IsCancellationRequested)
                 {
-                    RevokeDelivery(data);
+                    Retire();
                     if (callback.IsCompleted)
                         await ReleaseAfterCallbackAsync(callback, session, receipt).ConfigureAwait(false);
                     else
-                        _ = ReleaseAfterCallbackAsync(callback, session, receipt);
+                        _ = ReleaseAfterCallbackAsync(callback, session, receipt, deadline);
                 }
             }
         }
@@ -3152,7 +3473,7 @@ namespace Snet.Redis
         private static async Task FinishDeliveryAsync(StreamSession session, StreamReceipt receipt,
             bool accepted, CancellationToken token)
         {
-            long releaseUntil = Environment.TickCount64 + session.GraceMs;
+            long releaseUntil = Environment.TickCount64 + session.ExitMs;
             do
             {
                 try

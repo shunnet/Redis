@@ -99,6 +99,14 @@ namespace Snet.Redis
             [Display(true, true, true, ParamModel.dataCate.unmber)]
             public int StreamTakeoverGraceMs { get; set; } = 15000;
 
+            /// <summary>
+            /// 在退出宽限期后对仍在运行的旧回调额外保护的最长毫秒数，0 表示禁用额外保护。
+            /// 同机命名对象或 Redis 退出标记可证明旧回调未结束。不会延长处理租期或允许迟到确认。
+            /// </summary>
+            [Description("Streams 旧回调额外保护上限（毫秒）")]
+            [Display(true, true, true, ParamModel.dataCate.unmber)]
+            public int StreamCallbackGuardMs { get; set; } = 30000;
+
             /// <summary>按主题和消息 ID 去重的有效秒数。应覆盖最长离线和重试时间，不控制流数据保留周期。</summary>
             [Description("Streams 去重窗口（秒）")]
             [Display(true, true, true, ParamModel.dataCate.unmber)]
