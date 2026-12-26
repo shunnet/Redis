@@ -78,10 +78,18 @@ namespace Snet.Redis
             [Display(true, true, true, ParamModel.dataCate.text)]
             public string StreamGroup { get; set; } = "snet";
 
-            /// <summary>未确认消息允许接管前的空闲时间（毫秒），至少 1000。应大于正常批次处理时间。长回调续租成功后，租约至少保留 5000 毫秒。</summary>
+            /// <summary>未确认消息允许接管前的空闲时间（毫秒），至少 1000。应大于正常批次处理时间。处理中的消息还受独立租约保护。</summary>
             [Description("待确认消息接管间隔（毫秒）")]
             [Display(true, true, true, ParamModel.dataCate.unmber)]
             public int StreamClaimIdleMs { get; set; } = 60000;
+
+            /// <summary>
+            /// 首次领取及每次续租的最短保护时间（毫秒），至少 1000。实际租期取此值和接管空闲间隔中的较大值。
+            /// 应覆盖预期的断网、重连和调度延迟。消费者崩溃时，其他实例需等原租约失效才能执行回调。
+            /// </summary>
+            [Description("Streams 处理租约最短保护时间（毫秒）")]
+            [Display(true, true, true, ParamModel.dataCate.unmber)]
+            public int StreamLeaseProtectionMs { get; set; } = 30000;
 
             /// <summary>按主题和消息 ID 去重的有效秒数。应覆盖最长离线和重试时间，不控制流数据保留周期。</summary>
             [Description("Streams 去重窗口（秒）")]

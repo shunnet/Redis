@@ -88,12 +88,19 @@ await using var mq = new RedisOperate(new RedisData.Basics
     StreamMaxLength = 100_000
 });
 
-mq.OnDataEventAsync += (_, e) =>
+mq.OnDataEventAsync += async (_, e) =>
 {
     if (mq.GetStreamMessageId(e) is not Guid id) throw new InvalidDataException();
-    Console.WriteLine($"{id} {e.ResultData}");
-    if (!mq.Acknowledge(e)) throw new InvalidOperationException();
-    return Task.CompletedTask;
+    var lease = mq.GetStreamLeaseToken(e);
+    try
+    {
+        await Console.Out.WriteLineAsync($"{id} {e.ResultData}".AsMemory(), lease);
+        if (!mq.Acknowledge(e)) e.Status = false;
+    }
+    catch (OperationCanceledException)
+    {
+        e.Status = false;
+    }
 };
 
 var opened = await mq.OnAsync();
@@ -111,18 +118,27 @@ catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
 ### 确认和断线恢复
 
 - 每个工作实例设置稳定且唯一的 `SN`。新消费组从仍保留的最早条目开始。`Acknowledge` 登记确认意图，全部回调成功后才提交 XACK。未确认、处理失败或格式无效的条目保留在待确认列表中，同批正常条目可以继续处理。格式错误会阻止清理越过该条目，请监控 `XPENDING` 并排查写入端。
-- 只在业务成功后登记确认。SNET 异步事件会捕获 `OperationCanceledException`，取消或超时时请显式设置 `e.Status = false`，尤其在多个处理器共用同一事件时。续租失败后当前订阅会等待原回调结束并放弃本次确认，其他消费者仍可能接管。
+- 只在业务成功后登记确认。SNET 异步事件会捕获 `OperationCanceledException`，取消或超时时请显式设置 `e.Status = false`，尤其在多个处理器共用同一事件时。收到失权通知或超过本地保护期限后，旧事件不能再登记确认。
 - Streams 提供至少一次投递。重试 `ProduceStreamAsync` 时沿用同一主题、非空 ID 和相同字节。去重窗口内同 ID 不同内容会被拒绝。业务提交后确认前崩溃、租约过期或服务器时钟前跳都可能引发重投，业务端需持久化幂等。
 - 已建立的会话临时断线时可将消息写入本机待发目录。重启后使用相同目录、连接端点、数据库和 SN 才能恢复原记录。目录不可写或容量已满可能导致发布失败。限制目录访问权限并监控磁盘余量，根据可靠性要求配置 Redis 持久化、内存容量，并避免键被淘汰。
 - 离线写入成功只代表文件已落盘。补发时若 Redis 判定相同 ID 的内容冲突，原记录会另存为 `.conflict`，不再自动重发。请监控信息事件并人工核对冲突文件。若磁盘异常导致隔离失败，当前会话停止重试该文件，重开前必须先核对残留的 `.pending`，防止去重窗口到期后误发。
 - `ResponseType` 默认使用 UTF-8 文本 `Content`。二进制请选择 `Bytes`，需要主题及文本时选择 `ContentWithTopic`。流键与普通缓存前缀相互独立。
+
+### 长回调与接管
+
+首次领取就建立处理租约，每次成功续租后重新计时。租期取 `StreamClaimIdleMs` 和 `StreamLeaseProtectionMs` 的较大值，默认 60 秒。Redis 可以在租约有效时把待确认记录转给另一消费者，插件仍只允许持有有效租约的实例处理消息。临时断线时插件会在剩余期限内重试续租，回调已完成时用原令牌复核确认。旧令牌不能释放新租约。
+
+长回调应将 `GetStreamLeaseToken(e)` 返回的令牌传给耗时操作，并在业务提交前检查取消。失权、退订或回调结束都会取消该令牌。持续无法续租时，插件按本地单调时钟预留租期的 10%（最多 1 秒）通知业务退出。取消是协作式的，无法中止忽略令牌的代码，也无法撤销已完成的外部操作。租约到期后其他实例可重新处理，必须按业务 ID 幂等。
+
+例如，空闲接管间隔为 1200 毫秒、需要覆盖 35 秒断网时，可将 `StreamLeaseProtectionMs` 设为 60000，另留重连和调度余量。租期越长，进程崩溃后其他实例等待接管的时间也可能越长。主动退订时，插件会在回调退出后尝试释放租约。
 
 ### Streams 配置
 
 | 属性 | 默认值 | 说明 |
 |---|---|---|
 | `StreamGroup` | `snet` | 消费组名称 |
-| `StreamClaimIdleMs` | 60000 | 空闲接管间隔，至少 1000 毫秒。预留线程调度停顿和时钟误差。长回调首次续租成功后，每次续租的有效期至少为 5000 毫秒。进程崩溃后需等租约到期才能接管。 |
+| `StreamClaimIdleMs` | 60000 | 待确认消息的空闲接管间隔，至少 1000 毫秒。正常续租间隔为该值的三分之一。 |
+| `StreamLeaseProtectionMs` | 30000 | 首次领取和续租的最短保护时间，至少 1000 毫秒。按预计最长断线和重连时间配置。 |
 | `StreamDedupSeconds` | 86400 | 去重窗口，正整数秒。应覆盖最长重试和断线补发周期。 |
 | `StreamMaxLength` | 0 | 每个主题的目标保留条数，0 表示不限条数 |
 | `StreamRetentionSeconds` | 0 | 消息保留秒数，0 表示不限时长 |
@@ -139,6 +155,8 @@ catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
 每个主题按需使用最多 256 个去重 Hash 分片，使用完整 ID 和正文摘要判断重试。建议分别测量发布延迟和全部消费确认耗时。小批并发时，后续请求可能等待首条回执。窗口大小不限制调用方总并发数。
 
 批量发布复用旧去重键末尾的完整 ID 文本，将 16 字节原始 ID 与 32 字节 SHA-256 摘要作为一个参数传给 Lua，正文单独传输。已有流条目、分片路由和去重记录的格式不变，无需迁移数据或调整配置。
+
+领取、续租和确认时，脚本按流条目 ID 核对原业务 ID 和正文，防止同名流重建并复用条目 ID 后误确认。核对需要额外传输正文，使用大消息时应实测网络带宽和延迟。
 
 同一订阅在一个读取批次中串行处理消息。业务确认上一条后，插件可通过一次脚本调用提交该条确认并领取下一条，确认失败时不会继续执行下一条回调。批次末尾单独确认。断线导致结果不明时，插件使用原租约令牌和完成标记复核上一条；未完成的消息仍可由消费组接管。
 

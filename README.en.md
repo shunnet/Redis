@@ -88,12 +88,19 @@ await using var mq = new RedisOperate(new RedisData.Basics
     StreamMaxLength = 100_000
 });
 
-mq.OnDataEventAsync += (_, e) =>
+mq.OnDataEventAsync += async (_, e) =>
 {
     if (mq.GetStreamMessageId(e) is not Guid id) throw new InvalidDataException();
-    Console.WriteLine($"{id} {e.ResultData}");
-    if (!mq.Acknowledge(e)) throw new InvalidOperationException();
-    return Task.CompletedTask;
+    var lease = mq.GetStreamLeaseToken(e);
+    try
+    {
+        await Console.Out.WriteLineAsync($"{id} {e.ResultData}".AsMemory(), lease);
+        if (!mq.Acknowledge(e)) e.Status = false;
+    }
+    catch (OperationCanceledException)
+    {
+        e.Status = false;
+    }
 };
 
 var opened = await mq.OnAsync();
@@ -111,18 +118,27 @@ catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
 ### Delivery and recovery
 
 - Use a stable, unique `SN` per worker. A new group starts at the oldest retained entry. `Acknowledge` records intent. The plugin sends XACK after successful handling. Unacknowledged, failed or malformed entries remain pending while valid entries in the batch can proceed. A malformed entry blocks trimming beyond it. Monitor `XPENDING` and check the producer.
-- Acknowledge only after the business operation succeeds. SNET catches `OperationCanceledException` in async event handlers. Explicitly set `e.Status = false` on cancellation or timeout, especially when handlers share the same event. If lease renewal fails, this subscription waits for the original callback to finish and skips its acknowledgement. Other consumers may still take over.
+- Acknowledge only after the business operation succeeds. SNET catches `OperationCanceledException` in async event handlers. Explicitly set `e.Status = false` on cancellation or timeout, especially when handlers share the same event. The old event cannot register an acknowledgement once the plugin detects loss of ownership or reaches its local deadline.
 - Delivery is at least once. Retry `ProduceStreamAsync` with the same topic, nonempty ID and identical bytes. A conflicting payload is rejected within the deduplication window. A crash after a business commit, an expired lease or a server clock jump can cause redelivery. Keep business operations idempotent.
 - An established session can persist pending writes while disconnected. Reopen with the same outbox path, endpoints, database and SN to replay them. A full or unwritable outbox can reject a publish. Protect the directory and monitor free space. Configure Redis persistence and capacity for your durability requirements. Avoid key eviction.
 - An offline success confirms local persistence only. If Redis detects different content for the same ID during replay, the original record is saved as a `.conflict` file and automatic retries stop. Monitor information events and review these files. If the rename fails, retries stop for this session. Inspect the remaining `.pending` file before reopening to prevent replay after the deduplication window expires.
 - `ResponseType` defaults to UTF-8 `Content`. Use `Bytes` for binary data or `ContentWithTopic` for text with its topic. Stream keys are independent of the ordinary cache prefix.
+
+### Long callbacks and takeover
+
+The processing lease starts at acquisition and resets on each successful renewal. Its duration is the larger of `StreamClaimIdleMs` and `StreamLeaseProtectionMs`, 60 seconds by default. Redis may reassign a pending entry while its lease is valid. Only the lease holder may process it. During a temporary disconnection the plugin retries renewal within the remaining time. Completed callbacks use the original lease token to verify acknowledgement. A stale token cannot release a new lease.
+
+Pass `GetStreamLeaseToken(e)` to long operations and check for cancellation before committing business changes. The token is cancelled when ownership is lost, the subscription is cancelled or the callback ends. If renewal remains unavailable, the plugin reserves 10% of the lease (up to one second) on its local monotonic clock for the handler to stop. Cancellation is cooperative. It cannot stop code that ignores the token or undo external changes. After expiry another instance may process the message, so persist idempotency by business ID.
+
+For example, with a 1200 ms idle threshold, setting `StreamLeaseProtectionMs` to 60000 allows for a 35-second outage plus reconnection and scheduling delays. Longer leases can delay takeover after a process crash. On explicit unsubscribe the plugin tries to release the lease once the handler exits.
 
 ### Streams configuration
 
 | Property | Default | Meaning |
 |---|---|---|
 | `StreamGroup` | `snet` | Consumer group |
-| `StreamClaimIdleMs` | 60000 | Minimum idle time before takeover, at least 1000 ms. Allow for scheduling pauses and clock skew. After the first successful renewal for a long callback, each renewal grants at least 5000 ms. Following a crash, takeover must wait for that lease to expire. |
+| `StreamClaimIdleMs` | 60000 | Idle threshold for reclaiming pending messages, at least 1000 ms. Normal renewal interval is one third of this value. |
+| `StreamLeaseProtectionMs` | 30000 | Minimum lease duration in milliseconds from initial acquisition and each renewal. Set at least 1000 ms and allow for outages and reconnection. |
 | `StreamDedupSeconds` | 86400 | Positive deduplication window. Cover the longest expected retry and replay interval. |
 | `StreamMaxLength` | 0 | Retained entries per topic. Zero disables this limit. |
 | `StreamRetentionSeconds` | 0 | Retention age in seconds. Zero disables this limit. |
@@ -139,6 +155,8 @@ An instance with active Stream subscriptions sends the first message immediately
 Deduplication uses up to 256 hash shards per topic and compares complete IDs and payload digests. Measure publish latency and time to drain acknowledgements separately. Smaller bursts can wait for the first reply. The batch size does not limit total outstanding calls.
 
 Batched writes reuse the full ID text at the end of the legacy deduplication key. The 16-byte binary ID and 32-byte SHA-256 digest travel in one Lua argument, separate from the payload. Stream entries, shard routing and stored deduplication records keep their existing formats. No migration or configuration change is required.
+
+During acquisition, renewal and acknowledgement the script looks up the stream entry and compares the original business ID and payload. This prevents stale acknowledgements if a recreated stream reuses an entry ID. Verification transfers additional payload bytes. Measure bandwidth and latency with large messages.
 
 Each subscription processes a read batch serially. After the handler accepts a message, one script can commit its acknowledgement and acquire the next message. The next handler runs only after the previous acknowledgement succeeds. The last acknowledgement is sent separately. If a disconnect obscures the result, the plugin checks the previous acknowledgement using the original lease token and completion record. The group can reclaim unfinished messages.
 

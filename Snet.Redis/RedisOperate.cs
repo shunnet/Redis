@@ -160,9 +160,10 @@ namespace Snet.Redis
 
                     if (!Enum.IsDefined(options.TransportMode) || (options.TransportMode == RedisTransportMode.Streams &&
                         (string.IsNullOrWhiteSpace(options.StreamGroup) || options.StreamClaimIdleMs < 1000 ||
+                         options.StreamLeaseProtectionMs < 1000 ||
                          options.StreamDedupSeconds < 1 || options.StreamOutboxCapacity < 1 ||
                          options.StreamMaxLength < 0 || options.StreamRetentionSeconds < 0 || options.StreamCleanupIntervalSeconds < 1)))
-                        return await EndOperateAsync(false, "Streams 消费组、接管间隔、去重窗口、待发容量或保留策略无效", token: token).ConfigureAwait(false);
+                        return await EndOperateAsync(false, "Streams 消费组、接管间隔、租约、去重窗口、待发容量或保留策略无效", token: token).ConfigureAwait(false);
 
                     token.ThrowIfCancellationRequested();
                     // SDK 不支持连接取消，等连接返回后再检查，避免遗留无人持有的连接。
@@ -1949,7 +1950,7 @@ namespace Snet.Redis
 
         /// <summary>一次打开期间的不可变路由配置及专属资源，避免热更新或重开导致消息跨库。</summary>
         private readonly record struct StreamSession(
-            IDatabase Db, string Group, string Consumer, int IdleMs, int DedupSeconds, ResponseType Response,
+            IDatabase Db, string Group, string Consumer, int IdleMs, int LeaseMs, int DedupSeconds, ResponseType Response,
             int MaxLength, int RetentionSeconds, int CleanupSeconds,
             FileStream Lease, ConcurrentQueue<string> Pending, SemaphoreSlim Slots, CancellationTokenSource Stop,
             List<PendingWrite> Writes);
@@ -1976,13 +1977,63 @@ namespace Snet.Redis
         private Task replay = Task.CompletedTask;
 
         /// <summary>仅保留正在回调的事件，确认关联事件实例，不能跨消息或跨实例确认。</summary>
-        private readonly ConcurrentDictionary<EventDataResult, (Guid Id, bool Accepted)> deliveries = new();
+        private readonly ConcurrentDictionary<EventDataResult, StreamDelivery> deliveries = new();
+
+        /// <summary>以不可变快照同步登记和续租。只在业务主动索取取消令牌时分配取消源。</summary>
+        private readonly record struct StreamDelivery(Guid Id, long Deadline, bool Accepted = false,
+            CancellationTokenSource? Stop = null, CancellationToken Token = default);
 
         /// <summary>获取当前 Streams 消息的业务 ID，业务端可在同一事务中记录该 ID 并执行业务操作。</summary>
         /// <param name="data">当前 OnDataEvent 或 OnDataEventAsync 的事件参数。</param>
         /// <returns>非本实例的活动 Streams 消息返回 null。</returns>
         public Guid? GetStreamMessageId(EventDataResult data)
-            => deliveries.TryGetValue(data, out var delivery) ? delivery.Id : null;
+            => deliveries.TryGetValue(data, out var delivery) && Environment.TickCount64 < delivery.Deadline
+                ? delivery.Id : null;
+
+        /// <summary>
+        /// 获取当前 Streams 回调的处理权令牌。长耗时业务应将它传给支持取消的异步操作。
+        /// 租约失效、无法按期续租、退订或回调结束时取消。取消后不要再提交业务或登记确认。
+        /// </summary>
+        /// <param name="data">本实例当前的消费事件，不能使用事件副本。</param>
+        /// <returns>事件无效或不属于本实例时返回已取消的令牌。取消是协作式的，业务仍需按消息 ID 幂等。</returns>
+        public CancellationToken GetStreamLeaseToken(EventDataResult data)
+        {
+            while (deliveries.TryGetValue(data, out var value) && Environment.TickCount64 < value.Deadline)
+            {
+                if (value.Stop != null)
+                    return value.Token;
+                var stop = new CancellationTokenSource();
+                var updated = value with { Stop = stop, Token = stop.Token };
+                if (deliveries.TryUpdate(data, updated, value))
+                    return updated.Token;
+                stop.Dispose();
+            }
+            return new CancellationToken(canceled: true);
+        }
+
+        /// <summary>先撤销确认资格，再通知业务中止。取消回调可能反向调用退订，不能在消费循环中等待它。</summary>
+        private void RevokeDelivery(EventDataResult data)
+        {
+            if (deliveries.TryRemove(data, out var delivery) && delivery.Stop is { } stop)
+                _ = CancelDeliveryAsync(stop);
+        }
+
+        /// <summary>隔离业务取消处理器的异常，并在所有取消回调结束后释放本次取消源。</summary>
+        private static async Task CancelDeliveryAsync(CancellationTokenSource stop)
+        {
+            try
+            {
+                await stop.CancelAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // 外部注册的取消处理器不能中断消息接管和资源释放。
+            }
+            finally
+            {
+                stop.Dispose();
+            }
+        }
 
         /// <summary>
         /// 在业务处理成功后、事件返回前调用。所有回调正常结束且事件状态为成功时，插件才向 Redis 提交 XACK。
@@ -1991,7 +2042,15 @@ namespace Snet.Redis
         /// <param name="data">本次消费事件。多个处理器共用一次确认，应由完成业务提交的处理器负责确认。</param>
         /// <returns>是否已为活动事件登记确认意图，不代表 Redis 已收到 XACK。</returns>
         public bool Acknowledge(EventDataResult data)
-            => deliveries.TryGetValue(data, out var value) && deliveries.TryUpdate(data, (value.Id, true), value);
+        {
+            // 续租与登记可能并发。只更新确认位，不覆盖续租刚写入的期限，不允许复活已失效的事件。
+            while (deliveries.TryGetValue(data, out var value) && Environment.TickCount64 < value.Deadline)
+            {
+                if (value.Accepted || deliveries.TryUpdate(data, value with { Accepted = true }, value))
+                    return true;
+            }
+            return false;
+        }
 
         /// <summary>生成流键。同一主题的流与去重键使用相同的 Redis 集群哈希标签，独立于普通存储 TAG。</summary>
         /// <param name="topic">逻辑主题。</param>
@@ -2020,6 +2079,7 @@ namespace Snet.Redis
                 if (files.Length > options.StreamOutboxCapacity)
                     throw new InvalidOperationException("待发消息数量超过当前容量");
                 return new StreamSession(db, options.StreamGroup, options.SN, options.StreamClaimIdleMs,
+                    Math.Max(options.StreamClaimIdleMs, options.StreamLeaseProtectionMs),
                     options.StreamDedupSeconds, options.ResponseType, options.StreamMaxLength,
                     options.StreamRetentionSeconds, options.StreamCleanupIntervalSeconds, lease, new(files),
                     new(options.StreamOutboxCapacity - files.Length, options.StreamOutboxCapacity), new(), new());
@@ -2712,9 +2772,36 @@ namespace Snet.Redis
             return [.. Encoding.UTF8.GetBytes(key + ":ack:"), .. SHA256.HashData(identity)];
         }
 
-        /// <summary>核实条目仍待确认，防止旧批次重复投递。旧版 done 缺少内容凭据，升级后宁可重投也不直接确认。</summary>
-        private const string AcquireScript = DedupReadScript + CompletionScript + """
-            if not redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)[1] then return 0 end
+        /// <summary>
+        /// 流重建后同一条目 ID 可能指向不同消息。仅看待确认列表或租约不足以证明消息身份。
+        /// 在同一脚本中按流 ID 精确读取一条，逐字节核对原始业务 ID 和正文。
+        /// XAUTOCLAIM 可以改变待确认列表中的消费者名称，不能把该名称当作处理权凭证。
+        /// </summary>
+        private const string CurrentEntryScript = """
+            local function current()
+                local key, entry = KEYS[1], ARGV[2]
+                if not redis.call('XPENDING', key, ARGV[1], entry, entry, 1)[1] then return false end
+                local row = redis.call('XRANGE', key, entry, entry)[1]
+                if not row then return false end
+                local fields = row[2]
+                local name, data
+                for i = 1, #fields, 2 do
+                    if fields[i] == 'id' then
+                        if name then return false end
+                        name = fields[i+1]
+                    elseif fields[i] == 'data' then
+                        if data then return false end
+                        data = fields[i+1]
+                    end
+                end
+                return name == ARGV[#ARGV-3] and data == ARGV[#ARGV-2]
+            end
+
+            """;
+
+        /// <summary>先核实消息身份，再使用完成标记或领取租约。旧版 done 缺少内容凭据，不能直接确认。</summary>
+        private const string AcquireScript = DedupReadScript + CompletionScript + CurrentEntryScript + """
+            if not current() then return 0 end
             if completed() then
                 redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
                 return 0
@@ -2726,7 +2813,7 @@ namespace Snet.Redis
             """;
 
         /// <summary>只有持有本轮租约才能提交。核实待确认记录后写入限时标记并确认，断线重试不刷新完成标记的过期时间。</summary>
-        private const string ConfirmScript = DedupWriteScript + CompletionScript + """
+        private const string ConfirmScript = DedupWriteScript + CompletionScript + CurrentEntryScript + """
             local owner = redis.call('GET', KEYS[2])
             if owner ~= ARGV[3] then
                 if ARGV[4] == 'ack' and completed() then return 1 end
@@ -2734,13 +2821,12 @@ namespace Snet.Redis
             end
             if ARGV[4] == 'retry' then
                 redis.call('DEL', KEYS[2])
+            elseif not current() then
+                redis.call('DEL', KEYS[2])
+                return 0
             elseif ARGV[4] == 'renew' then
-                redis.call('PEXPIRE', KEYS[2], ARGV[5])
+                return redis.call('PEXPIRE', KEYS[2], ARGV[5])
             else
-                if not redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[2], ARGV[2], 1)[1] then
-                    redis.call('DEL', KEYS[2])
-                    return 0
-                end
                 local expires = milliseconds() + tonumber(ARGV[5]) * 1000
                 local stamp = struct.pack('>I6', expires)
                 local record = redis.call('HGET', bucket, id)
@@ -2767,19 +2853,25 @@ namespace Snet.Redis
             """ + "\n" + AcquireScript + "\n" + """
             end
             local result = confirm({KEYS[1], KEYS[2], KEYS[3], KEYS[4]},
-                {ARGV[1], ARGV[2], ARGV[3], 'ack', ARGV[4], ARGV[5], ARGV[6]})
+                {ARGV[1], ARGV[2], ARGV[3], 'ack', ARGV[4], ARGV[5], ARGV[6], ARGV[7], ARGV[8]})
             if result ~= 1 then return -1 end
             return acquire({KEYS[1], KEYS[5], KEYS[6], KEYS[7]},
-                {ARGV[1], ARGV[7], ARGV[8], ARGV[9], ARGV[10], ARGV[11]})
+                {ARGV[1], ARGV[9], ARGV[10], ARGV[11], ARGV[12], ARGV[13], ARGV[14], ARGV[15]})
             """;
 
-        /// <summary>仅在当前读取批次内保存一条已由业务接受、尚待 Redis 确认的消息。</summary>
+        /// <summary>一次领取使用的令牌和原始条目快照。只有确认成功或放弃后才允许丢弃原始正文。</summary>
         private readonly record struct StreamReceipt(RedisKey[] Keys, RedisValue EntryId, string Owner,
-            byte[] Field, byte[] Digest);
+            RedisValue Name, byte[] Payload, byte[] Field, byte[] Digest);
+
+        /// <summary>确认、续租和放弃都携带原令牌。脚本核对原始条目，不信任客户端的连接状态或本地时间。</summary>
+        private static Task<RedisResult> ConfirmCommandAsync(StreamSession session, StreamReceipt receipt, string action)
+            => session.Db.ScriptEvaluateAsync(ConfirmScript, receipt.Keys,
+                [session.Group, receipt.EntryId, receipt.Owner, action, action == "renew" ? session.LeaseMs : session.DedupSeconds,
+                    receipt.Name, receipt.Payload, receipt.Field, receipt.Digest]);
 
         /// <summary>
-        /// 同一主题串行回调。已接受的上一条与下一条领取一起提交，先确认、再领取，最后执行回调。
-        /// 遇到无效条目、断线或批次结束时，沿用独立确认路径收尾；未接受的条目立即释放租约。
+        /// 同一主题串行回调。正常情况下合并上一条确认和下一条领取，出错时使用原令牌独立复核。
+        /// 遇到无效条目时先提交上一条，再调用可能长时间等待的外部诊断处理器。
         /// </summary>
         private async Task DeliverBatchAsync(StreamSession session, string topic, string key, StreamEntry[] entries,
             CancellationToken token)
@@ -2791,30 +2883,36 @@ namespace Snet.Redis
                 foreach (var entry in entries)
                 {
                     token.ThrowIfCancellationRequested();
-                    if (!Guid.TryParseExact(entry["id"], "N", out var id) || id == Guid.Empty || entry["data"].IsNull)
+                    RedisValue name = entry["id"];
+                    if (!Guid.TryParseExact(name, "N", out var id) || id == Guid.Empty || entry["data"].IsNull)
                     {
-                        // 保留坏记录的待确认状态，避免每次接管都在同一条中断，饿死其后的正常消息。
-                        await ReportStreamErrorAsync(new InvalidDataException(InvalidEntryMessage), token)
-                            .ConfigureAwait(false);
+                        if (pending is { } valid)
+                        {
+                            await FinishDeliveryAsync(session, valid, true, token).ConfigureAwait(false);
+                            pending = null;
+                        }
+                        // 保留坏记录的待确认状态，避免每次接管都在同一条中断。
+                        await ReportStreamErrorAsync(new InvalidDataException(InvalidEntryMessage), token).ConfigureAwait(false);
                         continue;
                     }
 
                     byte[] field = id.ToByteArray();
-                    byte[] digest = SHA256.HashData((byte[])entry["data"]!);
-                    // 兼容上一版尚未过期的确认键，租约仍独立使用毫秒过期以支持断线接管。
+                    byte[] payload = (byte[])entry["data"]!;
+                    byte[] digest = SHA256.HashData(payload);
                     byte[] legacy = GetLegacyCompletionKey(key, session.Group, field, digest);
-                    RedisKey[] keys = [key, $"{key}:group:{encodedGroup}:{id:N}",
-                        legacy, GetDedupKey(key, field)];
+                    RedisKey[] keys = [key, $"{key}:group:{encodedGroup}:{id:N}", legacy, GetDedupKey(key, field)];
                     string owner = Guid.NewGuid().ToString("N");
+                    var receipt = new StreamReceipt(keys, entry.Id, owner, name, payload, field, digest);
                     long started = Environment.TickCount64;
                     RedisResult acquired;
                     if (pending is { } previous)
                     {
-                        // 网络异常或脚本执行中断时保留 pending，由 finally 按原令牌幂等确认。
+                        // 网络中断可能发生在确认之后、领取之前。保留 pending 到脚本返回，再决定是否继续。
                         acquired = await session.Db.ScriptEvaluateAsync(AdvanceScript,
                             [key, previous.Keys[1], previous.Keys[2], previous.Keys[3], keys[1], keys[2], keys[3]],
-                            [session.Group, previous.EntryId, previous.Owner, session.DedupSeconds, previous.Field,
-                                previous.Digest, entry.Id, owner, session.IdleMs, field, digest]).ConfigureAwait(false);
+                            [session.Group, previous.EntryId, previous.Owner, session.DedupSeconds, previous.Name,
+                                previous.Payload, previous.Field, previous.Digest, entry.Id, owner, session.LeaseMs,
+                                name, payload, field, digest]).ConfigureAwait(false);
                         pending = null;
                         if ((long)acquired < 0)
                             throw new InvalidOperationException("消息处理权已过期");
@@ -2822,114 +2920,210 @@ namespace Snet.Redis
                     else
                     {
                         acquired = await session.Db.ScriptEvaluateAsync(AcquireScript, keys,
-                            [session.Group, entry.Id, owner, session.IdleMs, field, digest]).ConfigureAwait(false);
+                            [session.Group, entry.Id, owner, session.LeaseMs, name, payload, field, digest]).ConfigureAwait(false);
                     }
                     if ((long)acquired != 1)
                         continue;
 
-                    // 确认或领取等待过长时，必须先校验并续租，不能使用过期的领取结果。
-                    if (Environment.TickCount64 - started >= session.IdleMs / 3)
+                    // 以发出命令的时间作为本地期限起点，不能把网络等待时间算作剩余租期。
+                    if (!token.IsCancellationRequested && Environment.TickCount64 - started >= session.IdleMs / 3)
                     {
-                        var renewed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
-                            [session.Group, entry.Id, owner, "renew", session.IdleMs, field, digest]).ConfigureAwait(false);
+                        started = Environment.TickCount64;
+                        var renewed = await ConfirmCommandAsync(session, receipt, "renew").ConfigureAwait(false);
                         if ((long)renewed != 1)
                             continue;
                     }
 
-                    token.ThrowIfCancellationRequested();
-                    var data = new EventDataResult(true, "收到 Redis Streams 消息", Decode(session.Response, topic, entry["data"]));
-                    deliveries[data] = (id, false);
+                    long deadline = GetDeliveryDeadline(session, started);
+                    if (token.IsCancellationRequested || Environment.TickCount64 >= deadline)
+                    {
+                        // 已取得处理权但尚未进入回调。退订或关闭须在客户端释放前归还本次令牌，不能等待整个租期。
+                        await ReleaseAfterCallbackAsync(Task.CompletedTask, session, receipt).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
+                        continue;
+                    }
+                    // 业务方可能原地修改字节数组，不能让它改变后续确认要核对的原文。
+                    object body = session.Response == ResponseType.Bytes
+                        ? payload.AsSpan().ToArray() : Decode(session.Response, topic, entry["data"]);
+                    var data = new EventDataResult(true, "收到 Redis Streams 消息", body);
+                    deliveries[data] = new StreamDelivery(id, deadline);
                     bool accepted = false;
                     try
                     {
-                        accepted = await InvokeStreamHandlerAsync(session, data, keys, entry.Id, owner, field, digest, token)
-                            .ConfigureAwait(false);
+                        accepted = await InvokeStreamHandlerAsync(session, data, receipt, deadline, token).ConfigureAwait(false);
                     }
                     finally
                     {
-                        deliveries.TryRemove(data, out _);
-                        if (accepted && !token.IsCancellationRequested)
-                            pending = new StreamReceipt(keys, entry.Id, owner, field, digest);
+                        RevokeDelivery(data);
+                        if (accepted)
+                            pending = receipt;
                         else if (!token.IsCancellationRequested)
-                            await FinishDeliveryAsync(session, keys, entry.Id, owner, field, digest, false, token).ConfigureAwait(false);
+                            await FinishDeliveryAsync(session, receipt, false, token).ConfigureAwait(false);
                     }
                 }
             }
             finally
             {
                 if (pending is { } last)
-                    await FinishDeliveryAsync(session, last.Keys, last.EntryId, last.Owner, last.Field,
-                        last.Digest, true, token).ConfigureAwait(false);
+                    await FinishDeliveryAsync(session, last, true, token).ConfigureAwait(false);
             }
         }
 
-        /// <summary>仅显式确认且回调成功才允许提交。长回调续租失败时保留未确认记录，供消费组重新接管。</summary>
-        private async Task<bool> InvokeStreamHandlerAsync(StreamSession session, EventDataResult data, RedisKey[] keys,
-            RedisValue entryId, string owner, byte[] field, byte[] digest, CancellationToken token)
+        /// <summary>按发送时的单调时钟保守估计有效时间，留出 10%（最多一秒）供业务在接管前响应取消。</summary>
+        private static long GetDeliveryDeadline(StreamSession session, long started)
+            => started + session.LeaseMs - Math.Min(1000, session.LeaseMs / 10);
+
+        /// <summary>续租只更新期限，不覆盖与续租并发登记的确认，也不重新添加已撤销的事件。</summary>
+        private void UpdateDeliveryDeadline(EventDataResult data, long deadline)
         {
-            // 用户回调可能同步调用 Off 或 UnConsume，不占用生命周期锁或阻塞退订。
-            Task callback = Task.Run(() => OnDataEventHandlerAsync(this, data), token);
+            while (deliveries.TryGetValue(data, out var value))
+            {
+                if (deliveries.TryUpdate(data, value with { Deadline = deadline }, value))
+                    return;
+            }
+        }
+
+        /// <summary>
+        /// 退订不等待用户回调，避免回调内关闭实例形成死锁。原处理器退出后仅释放本次租约，
+        /// 不允许迟到的确认。若已关闭或执行失败，Redis 自行到期后可接管。
+        /// </summary>
+        private static async Task ReleaseAfterCallbackAsync(Task callback, StreamSession session, StreamReceipt receipt)
+        {
+            try
+            {
+                await callback.ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // 已退订的业务异常只能观察，不能确认。
+            }
+            try
+            {
+                if (session.Db.Multiplexer.IsConnected)
+                    await ConfirmCommandAsync(session, receipt, "retry").ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // 关闭或断线期间无法及时释放，保留待确认记录和有限期租约。
+            }
+        }
+
+        /// <summary>
+        /// 临时断线不等于处理权丢失。期限内复用原令牌续租，已完成回调交给提交脚本最终核实。
+        /// 一旦确认失权或本地保护期耗尽，先撤销登记资格，再等待原回调，禁止同一订阅重叠执行。
+        /// </summary>
+        private async Task<bool> InvokeStreamHandlerAsync(StreamSession session, EventDataResult data,
+            StreamReceipt receipt, long initialDeadline, CancellationToken token)
+        {
+            Task callback = Task.Run(() => deliveries.TryGetValue(data, out var active) && Environment.TickCount64 < active.Deadline
+                ? OnDataEventHandlerAsync(this, data) : Task.CompletedTask, token);
+            long deadline = initialDeadline;
+            int interval = session.IdleMs / 3;
+            int delay = interval;
+            bool accepted = false;
             try
             {
                 while (!callback.IsCompleted)
                 {
+                    long remaining = deadline - Environment.TickCount64;
+                    if (remaining <= 0)
+                        break;
                     try
                     {
-                        await callback.WaitAsync(TimeSpan.FromMilliseconds(session.IdleMs / 3), token).ConfigureAwait(false);
+                        await callback.WaitAsync(TimeSpan.FromMilliseconds(Math.Min(delay, remaining)), token).ConfigureAwait(false);
                     }
                     catch (TimeoutException)
                     {
-                        // 回调本身也可能抛出 TimeoutException。若已结束，以下方 await 的真实结果为准。
+                        // 业务代码也可能抛出 TimeoutException，由下方 await 观察真实结果。
                         if (callback.IsCompleted)
                             break;
+                        long started = Environment.TickCount64;
+                        if (started >= deadline)
+                            break;
+                        delay = 200;
+                        if (!session.Db.Multiplexer.IsConnected)
+                            continue;
                         try
                         {
-                            // 长回调已经跨过首次续租点。为短接管配置留出调度停顿和往返延迟的余量，
-                            // 不改变初次领取、续租频率或 XAUTOCLAIM 的空闲阈值。脚本仍校验原租约令牌。
-                            int leaseMs = Math.Max(session.IdleMs, 5000);
-                            var renewed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
-                                [session.Group, entryId, owner, "renew", leaseMs, field, digest]).ConfigureAwait(false);
-                            if ((long)renewed == 1)
-                                continue;
+                            // 半开连接上 SDK 的命令超时可能长于租约。不能等到命令超时才撤销本地处理权。
+                            var renewal = ConfirmCommandAsync(session, receipt, "renew");
+                            RedisResult renewed;
+                            try
+                            {
+                                renewed = await renewal.WaitAsync(TimeSpan.FromMilliseconds(deadline - started), token)
+                                    .ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                // WaitAsync 只中止等待，底层请求仍可能迟到。仅观察结果，不据此恢复已过期的回调。
+                                _ = renewal.ContinueWith(static t => { _ = t.Exception; }, CancellationToken.None,
+                                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                                    TaskScheduler.Default);
+                                throw;
+                            }
+                            if ((long)renewed != 1 || Environment.TickCount64 >= deadline)
+                            {
+                                RevokeDelivery(data);
+                                break;
+                            }
+                            deadline = GetDeliveryDeadline(session, started);
+                            UpdateDeliveryDeadline(data, deadline);
+                            delay = interval;
                         }
-                        catch (Exception ex) when (!token.IsCancellationRequested)
+                        catch (Exception ex) when (IsTransient(ex) && !token.IsCancellationRequested)
                         {
-                            await ReportStreamErrorAsync(ex, token).ConfigureAwait(false);
+                            // 请求可能已执行，不能据此放弃业务确认，也不能在没有回执时推迟本地期限。
                         }
-                        // 失去租约或续租结果不明时，不再确认。等原处理器退出后才允许本订阅重试。
-                        // 退订仍能中断等待，避免回调内部关闭实例时相互等待。
-                        await callback.WaitAsync(token).ConfigureAwait(false);
-                        return false;
                     }
                 }
+                if (!callback.IsCompleted)
+                {
+                    RevokeDelivery(data);
+                    await callback.WaitAsync(token).ConfigureAwait(false);
+                    return false;
+                }
                 await callback.ConfigureAwait(false);
-                return data.Status && deliveries[data].Accepted;
+                accepted = !token.IsCancellationRequested && data.Status &&
+                    deliveries.TryGetValue(data, out var delivery) && delivery.Accepted;
+                return accepted;
             }
             catch (Exception ex) when (!token.IsCancellationRequested)
             {
-                // 业务处理失败只释放当前租约。Redis 确认和领取错误仍由外层中断批次。
+                RevokeDelivery(data);
                 await ReportStreamErrorAsync(ex, token).ConfigureAwait(false);
+                // 非暂态续租错误同样不允许丢下仍在执行的回调。
+                try
+                {
+                    await callback.WaitAsync(token).ConfigureAwait(false);
+                }
+                catch (Exception) when (!token.IsCancellationRequested)
+                {
+                    // 当前消息已明确失败，观察业务异常，其他消息仍应继续。
+                }
                 return false;
             }
             finally
             {
-                if (!callback.IsCompletedSuccessfully)
-                    _ = callback.ContinueWith(t => _ = t.Exception, CancellationToken.None,
-                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                if (!accepted && token.IsCancellationRequested)
+                {
+                    RevokeDelivery(data);
+                    if (callback.IsCompleted)
+                        await ReleaseAfterCallbackAsync(callback, session, receipt).ConfigureAwait(false);
+                    else
+                        _ = ReleaseAfterCallbackAsync(callback, session, receipt);
+                }
             }
         }
 
-        /// <summary>提交时断线只重试提交，不重新执行回调。超过处理权期限后交由消费组恢复。</summary>
-        private static async Task FinishDeliveryAsync(StreamSession session, RedisKey[] keys, RedisValue entryId,
-            string owner, byte[] field, byte[] digest, bool accepted, CancellationToken token)
+        /// <summary>已登记的确认至少尝试提交一次。断线只重试提交，不重新执行回调，令牌过期后交由消费组恢复。</summary>
+        private static async Task FinishDeliveryAsync(StreamSession session, StreamReceipt receipt,
+            bool accepted, CancellationToken token)
         {
-            // 已在有效回调中登记的确认至少尝试提交一次。退订只终止后续重试，避免取消落在两条消息之间时遗漏确认。
             do
             {
                 try
                 {
-                    var confirmed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
-                        [session.Group, entryId, owner, accepted ? "ack" : "retry", session.DedupSeconds, field, digest]).ConfigureAwait(false);
+                    var confirmed = await ConfirmCommandAsync(session, receipt, accepted ? "ack" : "retry").ConfigureAwait(false);
                     if (accepted && (long)confirmed != 1)
                         throw new InvalidOperationException("消息处理权已过期");
                     return;
