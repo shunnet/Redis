@@ -85,11 +85,19 @@ namespace Snet.Redis
 
             /// <summary>
             /// 首次领取及每次续租的最短保护时间（毫秒），至少 1000。实际租期取此值和接管空闲间隔中的较大值。
-            /// 应覆盖预期的断网、重连和调度延迟。消费者崩溃时，其他实例需等原租约失效才能执行回调。
+            /// 应覆盖预期的断网、重连和调度延迟。退出宽限期不延长业务确认或续租资格。
             /// </summary>
             [Description("Streams 处理租约最短保护时间（毫秒）")]
             [Display(true, true, true, ParamModel.dataCate.unmber)]
             public int StreamLeaseProtectionMs { get; set; } = 30000;
+
+            /// <summary>
+            /// 处理租约过期后为旧回调退出预留的毫秒数，0 表示不额外等待。宽限期内拒绝确认、续租和新回调。
+            /// 旧回调退出后可提前释放。进程崩溃或持续断线时，保护自动到期，仍需按业务 ID 幂等。
+            /// </summary>
+            [Description("Streams 接管宽限时间（毫秒）")]
+            [Display(true, true, true, ParamModel.dataCate.unmber)]
+            public int StreamTakeoverGraceMs { get; set; } = 15000;
 
             /// <summary>按主题和消息 ID 去重的有效秒数。应覆盖最长离线和重试时间，不控制流数据保留周期。</summary>
             [Description("Streams 去重窗口（秒）")]
