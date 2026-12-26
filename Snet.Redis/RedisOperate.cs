@@ -18,9 +18,9 @@ namespace Snet.Redis
     /// <br/>
     /// 功能：<br/>
     /// - 基于 StackExchange.Redis 实现 Redis 数据库操作<br/>
-    /// - 支持 String、List、Hash、SortedSet、Key 五大数据类型<br/>
+    /// - 支持 String、List、Hash、SortedSet 和键管理操作<br/>
     /// - 支持发布/订阅消息模式<br/>
-    /// - 实现 IMq，频道按原名精确匹配，不附加 TAG，不受数据库编号隔离<br/>
+    /// - 实现 IMq，Pub/Sub 频道不受数据库编号隔离，Streams 在选定数据库内持久化，两者均不附加 TAG<br/>
     /// - 支持同步/异步双模式操作<br/>
     /// - 支持 TAG 前缀自动拼接、模糊查询批量删除
     /// </summary>
@@ -64,6 +64,9 @@ namespace Snet.Redis
         /// 数据库
         /// </summary>
         private IDatabase? database;
+
+        /// <summary>本次连接使用的 Pub/Sub 响应类型，订阅队列按值捕获，重开连接时才更新。</summary>
+        private ResponseType responseType;
 
         /// <summary>仅保护连接快照和在途计数，不在锁内执行网络请求或用户回调。</summary>
         private readonly Lock operationLock = new();
@@ -137,6 +140,7 @@ namespace Snet.Redis
         public override async Task<OperateResult> OnAsync(CancellationToken token = default)
         {
             await BegOperateAsync(token).ConfigureAwait(false);
+            var options = basics?.Snapshot();
             if (Interlocked.CompareExchange(ref opening, 1, 0) != 0)
                 return await EndOperateAsync(false, "正在连接", token: token).ConfigureAwait(false);
 
@@ -150,19 +154,19 @@ namespace Snet.Redis
                 {
                     if (disposed || conn != null)
                         return await EndOperateAsync(false, disposed ? "已释放" : "连接正在恢复", token: token).ConfigureAwait(false);
-                    if (basics == null || string.IsNullOrWhiteSpace(basics.SN) ||
-                        string.IsNullOrWhiteSpace(basics.ConnectStr) || !Enum.IsDefined(basics.ResponseType))
+                    if (options == null || string.IsNullOrWhiteSpace(options.SN) ||
+                        string.IsNullOrWhiteSpace(options.ConnectStr) || !Enum.IsDefined(options.ResponseType))
                         return await EndOperateAsync(false, "Redis 实例标识、连接字符串或响应类型无效", token: token).ConfigureAwait(false);
 
-                    if (!Enum.IsDefined(basics.TransportMode) || (basics.TransportMode == RedisTransportMode.Streams &&
-                        (string.IsNullOrWhiteSpace(basics.StreamGroup) || basics.StreamClaimIdleMs < 1000 ||
-                         basics.StreamDedupSeconds < 1 || basics.StreamOutboxCapacity < 1 ||
-                         basics.StreamMaxLength < 0 || basics.StreamRetentionSeconds < 0 || basics.StreamCleanupIntervalSeconds < 1)))
+                    if (!Enum.IsDefined(options.TransportMode) || (options.TransportMode == RedisTransportMode.Streams &&
+                        (string.IsNullOrWhiteSpace(options.StreamGroup) || options.StreamClaimIdleMs < 1000 ||
+                         options.StreamDedupSeconds < 1 || options.StreamOutboxCapacity < 1 ||
+                         options.StreamMaxLength < 0 || options.StreamRetentionSeconds < 0 || options.StreamCleanupIntervalSeconds < 1)))
                         return await EndOperateAsync(false, "Streams 消费组、接管间隔、去重窗口、待发容量或保留策略无效", token: token).ConfigureAwait(false);
 
                     token.ThrowIfCancellationRequested();
                     // SDK 不支持连接取消，等连接返回后再检查，避免遗留无人持有的连接。
-                    var client = await ConnectionMultiplexer.ConnectAsync(basics.ConnectStr).ConfigureAwait(false);
+                    var client = await ConnectionMultiplexer.ConnectAsync(options.ConnectStr).ConfigureAwait(false);
                     if (token.IsCancellationRequested || disposed || !client.IsConnected)
                     {
                         await client.DisposeAsync().ConfigureAwait(false);
@@ -172,10 +176,11 @@ namespace Snet.Redis
                     // 先取得数据库再对外发布连接，数据库编号无效时也必须释放客户端。
                     try
                     {
-                        var selected = client.GetDatabase(basics.DataBaseID);
-                        StreamSession? session = basics.TransportMode == RedisTransportMode.Streams ? OpenStreams(selected, basics) : null;
+                        var selected = client.GetDatabase(options.DataBaseID);
+                        StreamSession? session = options.TransportMode == RedisTransportMode.Streams ? OpenStreams(selected, options) : null;
                         lock (operationLock)
                         {
+                            responseType = options.ResponseType;
                             streams = session;
                             database = selected;
                             conn = client;
@@ -353,6 +358,21 @@ namespace Snet.Redis
             client.ConfigurationChangedBroadcast -= Conn_ConfigurationChangedBroadcast;
         }
 
+        /// <summary>忽略旧连接迟到的通知，隔离外部同步处理器异常，防止干扰 SDK 的重连和事件分发。</summary>
+        private void ReportConnectionEvent(object? sender, EventInfoResult info)
+        {
+            if (sender == null || sender != conn || disposed || closing)
+                return;
+            try
+            {
+                OnInfoEventHandler(sender, info);
+            }
+            catch (Exception)
+            {
+                // 不向同一故障处理器递归报告异常。
+            }
+        }
+
         /// <summary>
         /// 建立物理连接时
         /// </summary>
@@ -360,7 +380,7 @@ namespace Snet.Redis
         /// <param name="e"></param>
         private void Conn_ConnectionRestored(object? sender, ConnectionFailedEventArgs e)
         {
-            OnInfoEventHandler(sender, new EventInfoResult(true, $"{nameof(Conn_ConnectionRestored)}: {e.ConnectionType}"));
+            ReportConnectionEvent(sender, new EventInfoResult(true, $"{nameof(Conn_ConnectionRestored)}: {e.ConnectionType}"));
         }
 
         /// <summary>
@@ -370,7 +390,7 @@ namespace Snet.Redis
         /// <param name="e"></param>
         private void Conn_ConfigurationChangedBroadcast(object? sender, EndPointEventArgs e)
         {
-            OnInfoEventHandler(sender, new EventInfoResult(true, $"{nameof(Conn_ConfigurationChangedBroadcast)}: {e.EndPoint}"));
+            ReportConnectionEvent(sender, new EventInfoResult(true, $"{nameof(Conn_ConfigurationChangedBroadcast)}: {e.EndPoint}"));
         }
 
         /// <summary>
@@ -380,7 +400,7 @@ namespace Snet.Redis
         /// <param name="e"></param>
         private void Conn_InternalError(object? sender, InternalErrorEventArgs e)
         {
-            OnInfoEventHandler(sender, new EventInfoResult(true, $"{nameof(Conn_InternalError)}: {e.Exception}"));
+            ReportConnectionEvent(sender, new EventInfoResult(false, $"{nameof(Conn_InternalError)}: {e.Exception?.GetType().Name}"));
         }
 
         /// <summary>
@@ -390,7 +410,7 @@ namespace Snet.Redis
         /// <param name="e"></param>
         private void Conn_HashSlotMoved(object? sender, HashSlotMovedEventArgs e)
         {
-            OnInfoEventHandler(sender, new EventInfoResult(true, $"{nameof(Conn_HashSlotMoved)}: {nameof(e.OldEndPoint)}-{e.OldEndPoint} To {nameof(e.NewEndPoint)}-{e.NewEndPoint}"));
+            ReportConnectionEvent(sender, new EventInfoResult(true, $"{nameof(Conn_HashSlotMoved)}: {nameof(e.OldEndPoint)}-{e.OldEndPoint} To {nameof(e.NewEndPoint)}-{e.NewEndPoint}"));
         }
 
         /// <summary>
@@ -400,7 +420,7 @@ namespace Snet.Redis
         /// <param name="e"></param>
         private void Conn_ConfigurationChanged(object? sender, EndPointEventArgs e)
         {
-            OnInfoEventHandler(sender, new EventInfoResult(true, $"{nameof(Conn_ConfigurationChanged)}: {e.EndPoint}"));
+            ReportConnectionEvent(sender, new EventInfoResult(true, $"{nameof(Conn_ConfigurationChanged)}: {e.EndPoint}"));
         }
 
         /// <summary>
@@ -410,7 +430,7 @@ namespace Snet.Redis
         /// <param name="e"></param>
         private void Conn_ErrorMessage(object? sender, RedisErrorEventArgs e)
         {
-            OnInfoEventHandler(sender, new EventInfoResult(true, $"{nameof(Conn_ErrorMessage)}: {e.Message}"));
+            ReportConnectionEvent(sender, new EventInfoResult(false, $"{nameof(Conn_ErrorMessage)}: Redis 服务端错误"));
         }
 
         /// <summary>
@@ -420,19 +440,36 @@ namespace Snet.Redis
         /// <param name="e"></param>
         private void Conn_ConnectionFailed(object? sender, ConnectionFailedEventArgs e)
         {
-            OnInfoEventHandler(sender, new EventInfoResult(false, $"{nameof(Conn_ConnectionFailed)}: {e.FailureType}"));
+            ReportConnectionEvent(sender, new EventInfoResult(false, $"{nameof(Conn_ConnectionFailed)}: {e.FailureType}"));
         }
 
 
 
         #endregion 注册事件
 
+        /// <summary>与 Snet.Utility.ToJson 保持一致，保留公共字段以及 NaN 和正负无穷值。</summary>
+        private static readonly JsonSerializerOptions valueOptions = new()
+        {
+            IncludeFields = true,
+            NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals
+        };
+
         /// <summary>不存在的键、字段或空列表返回默认值。已存在但格式错误的数据仍报告反序列化错误。</summary>
         /// <typeparam name="T">目标数据类型。</typeparam>
         /// <param name="value">Redis 返回的原始值。</param>
         /// <returns>反序列化后的对象或默认值。</returns>
         private static T? DeserializeValue<T>(RedisValue value)
-            => value.IsNull ? default : JsonSerializer.Deserialize<T>(value.ToString());
+            => value.IsNull ? default : JsonSerializer.Deserialize<T>(value.ToString(), valueOptions);
+
+        /// <summary>SDK 会把 null 转换成删除指令。写入前拒绝空引用，允许长度为零的字符串。</summary>
+        private static string RequireValue(string value) => value ?? throw new ArgumentNullException(nameof(value));
+
+        /// <summary>泛型写入拒绝空引用，避免把 RedisValue.Null 当作删除指令。</summary>
+        private static string SerializeValue<T>(T value)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            return value.ToJson();
+        }
 
         #region String 操作
         /// <summary>
@@ -447,7 +484,7 @@ namespace Snet.Redis
             if (operation.Database is { } db)
             {
 
-                return db.StringSet(GTAG(key), value, new TimeSpan(0, 0, 0, 0, basics.Expiry));
+                return db.StringSet(GTAG(key), RequireValue(value), new TimeSpan(0, 0, 0, 0, basics.Expiry));
             }
             else
             {
@@ -483,7 +520,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return db.StringSet(keyValuePairs.Select(x => new KeyValuePair<RedisKey, RedisValue>(GTAG(x.Key), x.Value)).ToArray());
+                return db.StringSet(GetPairs(keyValuePairs));
             }
             else
             {
@@ -502,7 +539,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return db.StringSet(GTAG(key), value?.ToJson(), new TimeSpan(0, 0, 0, 0, basics.Expiry));
+                return db.StringSet(GTAG(key), SerializeValue(value), new TimeSpan(0, 0, 0, 0, basics.Expiry));
             }
             else
             {
@@ -539,7 +576,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return await db.StringSetAsync(GTAG(key), value, new TimeSpan(0, 0, 0, 0, basics.Expiry)).ConfigureAwait(false);
+                return await db.StringSetAsync(GTAG(key), RequireValue(value), new TimeSpan(0, 0, 0, 0, basics.Expiry)).ConfigureAwait(false);
             }
             else
             {
@@ -575,7 +612,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return await db.StringSetAsync(keyValuePairs.Select(x => new KeyValuePair<RedisKey, RedisValue>(GTAG(x.Key), x.Value)).ToArray()).ConfigureAwait(false);
+                return await db.StringSetAsync(GetPairs(keyValuePairs)).ConfigureAwait(false);
             }
             return false;
         }
@@ -591,7 +628,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return await db.StringSetAsync(GTAG(key), value?.ToJson(), new TimeSpan(0, 0, 0, 0, basics.Expiry)).ConfigureAwait(false);
+                return await db.StringSetAsync(GTAG(key), SerializeValue(value), new TimeSpan(0, 0, 0, 0, basics.Expiry)).ConfigureAwait(false);
             }
             else
             {
@@ -800,7 +837,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return db.ListRightPush(GTAG(key), value?.ToJson());
+                return db.ListRightPush(GTAG(key), SerializeValue(value));
             }
             else
             {
@@ -819,7 +856,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return db.ListLeftPush(GTAG(key), value?.ToJson());
+                return db.ListLeftPush(GTAG(key), SerializeValue(value));
             }
             else
             {
@@ -1006,7 +1043,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return await db.ListRightPushAsync(GTAG(key), value?.ToJson()).ConfigureAwait(false);
+                return await db.ListRightPushAsync(GTAG(key), SerializeValue(value)).ConfigureAwait(false);
             }
             else
             {
@@ -1025,7 +1062,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return await db.ListLeftPushAsync(GTAG(key), value.ToJson()).ConfigureAwait(false);
+                return await db.ListLeftPushAsync(GTAG(key), SerializeValue(value)).ConfigureAwait(false);
             }
             else
             {
@@ -1106,7 +1143,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return db.HashSet(GTAG(key), hashField, value);
+                return db.HashSet(GTAG(key), hashField, RequireValue(value));
             }
             else
             {
@@ -1124,7 +1161,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                db.HashSet(GTAG(key), hashFields.Select(x => new HashEntry(x.Key, x.Value)).ToArray());
+                db.HashSet(GTAG(key), hashFields.Select(x => new HashEntry(x.Key, RequireValue(x.Value))).ToArray());
             }
         }
 
@@ -1217,7 +1254,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return db.HashSet(GTAG(key), hashField, value?.ToJson());
+                return db.HashSet(GTAG(key), hashField, SerializeValue(value));
             }
             else
             {
@@ -1315,7 +1352,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return await db.HashSetAsync(GTAG(key), hashField, value).ConfigureAwait(false);
+                return await db.HashSetAsync(GTAG(key), hashField, RequireValue(value)).ConfigureAwait(false);
             }
             else
             {
@@ -1333,7 +1370,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                await db.HashSetAsync(GTAG(key), hashFields.Select(x => new HashEntry(x.Key, x.Value)).ToArray()).ConfigureAwait(false);
+                await db.HashSetAsync(GTAG(key), hashFields.Select(x => new HashEntry(x.Key, RequireValue(x.Value))).ToArray()).ConfigureAwait(false);
             }
             else
             {
@@ -1428,7 +1465,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return await db.HashSetAsync(GTAG(key), hashField, value?.ToJson()).ConfigureAwait(false);
+                return await db.HashSetAsync(GTAG(key), hashField, SerializeValue(value)).ConfigureAwait(false);
             }
             else
             {
@@ -1711,7 +1748,7 @@ namespace Snet.Redis
         /// <summary>
         /// 删除指定Key
         /// </summary>
-        /// <param name="key">键(带*号支持模糊查询批量删除)</param>
+        /// <param name="key">包含 * 时分批匹配并删除普通缓存键，跳过 Streams 保留前缀。并发写入时不提供全库快照。</param>
         /// <returns>返回结果（true：表示成功）</returns>
         public bool KeyDelete(string key)
         {
@@ -1719,15 +1756,22 @@ namespace Snet.Redis
             if (operation.Database is not { } db)
                 return false;
 
+            ArgumentNullException.ThrowIfNull(key);
             if (!key.Contains('*'))
                 return db.KeyDelete(GTAG(key));
 
             // 前缀始终按字面值匹配，查询得到的物理键不再重复拼接 TAG。
             string prefix = GTAG(string.Empty).Replace("\\", "\\\\").Replace("*", "\\*")
                 .Replace("?", "\\?").Replace("[", "\\[");
-            var matches = (RedisKey[]?)FuzzyQuery(db, prefix + key).GetAwaiter().GetResult();
-            // 保持原有批量语义，匹配结果为空也表示操作执行成功。
-            return matches != null && (matches.Length == 0 || db.KeyDelete(matches) >= 0);
+            // 每页在服务端原子筛选和删除。游标保持十进制文本，避免大于 Int64 的游标被截断。
+            string pattern = prefix + key;
+            string cursor = "0";
+            do
+            {
+                cursor = (string?)db.ScriptEvaluate(DeletePageScript, values: [cursor, pattern, StreamPrefix])
+                    ?? throw new InvalidDataException("Redis 未返回扫描游标");
+            } while (cursor != "0");
+            return true;
         }
 
         /// <summary>
@@ -1740,7 +1784,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return db.KeyDelete(keys.Select(x => (RedisKey)GTAG(x)).ToArray());
+                return db.KeyDelete(GetKeys(keys));
             }
             else
             {
@@ -1832,7 +1876,7 @@ namespace Snet.Redis
             using var operation = BeginOperation();
             if (operation.Database is { } db)
             {
-                return await db.KeyDeleteAsync(keys.Select(x => (RedisKey)GTAG(x)).ToArray()).ConfigureAwait(false);
+                return await db.KeyDeleteAsync(GetKeys(keys)).ConfigureAwait(false);
             }
             else
             {
@@ -1913,6 +1957,15 @@ namespace Snet.Redis
         /// <summary>与当前连接一起在 operationLock 保护下发布和摘除。</summary>
         private StreamSession? streams;
 
+        /// <summary>全部 Streams 内部键的保留前缀，普通缓存通配删除不能越过此边界。</summary>
+        private const string StreamPrefix = "Snet:Streams:{";
+
+        /// <summary>允许对外报告的冲突原因，不能包含消息 ID 或正文。</summary>
+        private const string ConflictMessage = "消息 ID 已用于其他内容";
+
+        /// <summary>无效流条目的固定诊断，不输出原始数据。</summary>
+        private const string InvalidEntryMessage = "流中存在不符合消息格式的条目";
+
         /// <summary>仅作为同实例收发的优化提示。订阅变更与发布交错时，两条路径使用相同的原子脚本。</summary>
         private volatile bool hasStreamReaders;
 
@@ -1946,7 +1999,7 @@ namespace Snet.Redis
         public static string GetStreamKey(string topic)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(topic);
-            return $"Snet:Streams:{{{Uri.EscapeDataString(topic)}}}";
+            return StreamPrefix + Uri.EscapeDataString(topic) + "}";
         }
 
         /// <summary>打开实例独占的待发目录，恢复上次已提交但尚未收到服务器确认的记录。</summary>
@@ -2246,7 +2299,7 @@ namespace Snet.Redis
             {
                 var write = writes[i];
                 if ((conflicts & (1 << i)) != 0)
-                    write.Completion.TrySetException(new InvalidDataException("消息 ID 已用于其他内容"));
+                    write.Completion.TrySetException(new InvalidDataException(ConflictMessage));
                 else if ((failures & (1 << i)) == 0)
                     write.Completion.TrySetResult();
                 else
@@ -2354,7 +2407,7 @@ namespace Snet.Redis
                 result = await AppendCommand(session.Db, item, session.DedupSeconds).ConfigureAwait(false);
             }
             if ((long)result < 0)
-                throw new InvalidDataException("消息 ID 已用于其他内容");
+                throw new InvalidDataException(ConflictMessage);
         }
 
         /// <summary>纯发布、较大载荷、窗口首条及待发文件重放均直接执行。</summary>
@@ -2470,6 +2523,7 @@ namespace Snet.Redis
         {
             if (!session.Pending.TryDequeue(out var file))
                 return;
+            bool conflict = false;
             try
             {
                 StreamRecord item;
@@ -2477,12 +2531,27 @@ namespace Snet.Redis
                     item = await JsonSerializer.DeserializeAsync<StreamRecord>(input, cancellationToken: session.Stop.Token).ConfigureAwait(false);
                 if (item.Id == Guid.Empty || item.Payload == null || string.IsNullOrWhiteSpace(item.Topic))
                     throw new InvalidDataException("待发记录无效");
-                await AppendStreamAsync(session, item).ConfigureAwait(false);
+                try
+                {
+                    await AppendStreamAsync(session, item).ConfigureAwait(false);
+                }
+                catch (InvalidDataException ex) when (ex.Message == ConflictMessage)
+                {
+                    // Redis 已明确拒绝同 ID 的不同正文。保留现场供人工核对，禁止等去重窗口结束后再次写入。
+                    conflict = true;
+                    string destination = Path.ChangeExtension(file, ".conflict");
+                    if (File.Exists(destination))
+                        destination = Path.ChangeExtension(file, $"{Guid.NewGuid():N}.conflict");
+                    File.Move(file, destination);
+                    session.Slots.Release();
+                    throw;
+                }
                 File.Delete(file);
                 session.Slots.Release();
             }
-            catch
+            catch when (!conflict)
             {
+                // 只有尚未判定冲突的记录才允许重试。隔离时磁盘报错也不能重新发布冲突正文。
                 session.Pending.Enqueue(file);
                 throw;
             }
@@ -2722,8 +2791,13 @@ namespace Snet.Redis
                 foreach (var entry in entries)
                 {
                     token.ThrowIfCancellationRequested();
-                    if (!Guid.TryParseExact(entry["id"], "N", out var id) || entry["data"].IsNull)
-                        throw new InvalidDataException("流中存在不符合消息格式的条目");
+                    if (!Guid.TryParseExact(entry["id"], "N", out var id) || id == Guid.Empty || entry["data"].IsNull)
+                    {
+                        // 保留坏记录的待确认状态，避免每次接管都在同一条中断，饿死其后的正常消息。
+                        await ReportStreamErrorAsync(new InvalidDataException(InvalidEntryMessage), token)
+                            .ConfigureAwait(false);
+                        continue;
+                    }
 
                     byte[] field = id.ToByteArray();
                     byte[] digest = SHA256.HashData((byte[])entry["data"]!);
@@ -2803,16 +2877,39 @@ namespace Snet.Redis
                     {
                         await callback.WaitAsync(TimeSpan.FromMilliseconds(session.IdleMs / 3), token).ConfigureAwait(false);
                     }
-                    catch (TimeoutException) when (!callback.IsCompleted)
+                    catch (TimeoutException)
                     {
-                        var renewed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
-                            [session.Group, entryId, owner, "renew", session.IdleMs, field, digest]).ConfigureAwait(false);
-                        if ((long)renewed != 1)
-                            return false;
+                        // 回调本身也可能抛出 TimeoutException。若已结束，以下方 await 的真实结果为准。
+                        if (callback.IsCompleted)
+                            break;
+                        try
+                        {
+                            // 长回调已经跨过首次续租点。为短接管配置留出调度停顿和往返延迟的余量，
+                            // 不改变初次领取、续租频率或 XAUTOCLAIM 的空闲阈值。脚本仍校验原租约令牌。
+                            int leaseMs = Math.Max(session.IdleMs, 5000);
+                            var renewed = await session.Db.ScriptEvaluateAsync(ConfirmScript, keys,
+                                [session.Group, entryId, owner, "renew", leaseMs, field, digest]).ConfigureAwait(false);
+                            if ((long)renewed == 1)
+                                continue;
+                        }
+                        catch (Exception ex) when (!token.IsCancellationRequested)
+                        {
+                            await ReportStreamErrorAsync(ex, token).ConfigureAwait(false);
+                        }
+                        // 失去租约或续租结果不明时，不再确认。等原处理器退出后才允许本订阅重试。
+                        // 退订仍能中断等待，避免回调内部关闭实例时相互等待。
+                        await callback.WaitAsync(token).ConfigureAwait(false);
+                        return false;
                     }
                 }
                 await callback.ConfigureAwait(false);
                 return data.Status && deliveries[data].Accepted;
+            }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                // 业务处理失败只释放当前租约。Redis 确认和领取错误仍由外层中断批次。
+                await ReportStreamErrorAsync(ex, token).ConfigureAwait(false);
+                return false;
             }
             finally
             {
@@ -3018,7 +3115,8 @@ namespace Snet.Redis
                         subscriptions[topic] = queue;
                         try
                         {
-                            queue.OnMessage(item => DispatchAsync(topic, queue, item.Message));
+                            var response = responseType;
+                        queue.OnMessage(item => DispatchAsync(topic, queue, item.Message, response));
                         }
                         catch
                         {
@@ -3063,7 +3161,7 @@ namespace Snet.Redis
                 await lifecycle.WaitAsync(token).ConfigureAwait(false);
                 try
                 {
-                    if (client != conn || disposed || (!streams.HasValue && (!online || !client.IsConnected)))
+                    if (client != conn || disposed)
                         return await EndOperateAsync(false, "连接已变化", token: token).ConfigureAwait(false);
                     if (streams.HasValue)
                     {
@@ -3080,6 +3178,13 @@ namespace Snet.Redis
                     if (!subscriptions.TryGetValue(topic, out var queue))
                         return await EndOperateAsync(false, "此主题不存在", token: token).ConfigureAwait(false);
 
+                    if (!online || !client.IsConnected)
+                    {
+                        // 暂时离线时只移除此队列，避免 SDK 重连后恢复已取消的订阅，保留原生处理器。
+                        queue.Unsubscribe(CommandFlags.FireAndForget);
+                        subscriptions.TryRemove(topic, out _);
+                        return await EndOperateAsync(true, token: token).ConfigureAwait(false);
+                    }
                     try
                     {
                         await queue.UnsubscribeAsync().ConfigureAwait(false);
@@ -3112,14 +3217,15 @@ namespace Snet.Redis
         /// <param name="topic">原始频道名称。</param>
         /// <param name="queue">本次订阅对应的队列。</param>
         /// <param name="value">Redis 原始消息，不对二进制内容做文本转换。</param>
-        private async Task DispatchAsync(string topic, ChannelMessageQueue queue, RedisValue value)
+        /// <param name="response">订阅所属连接的响应类型。</param>
+        private async Task DispatchAsync(string topic, ChannelMessageQueue queue, RedisValue value, ResponseType response)
         {
             if (disposed || closing || !subscriptions.TryGetValue(topic, out var active) || active != queue)
                 return;
 
             try
             {
-                object data = Decode(basics.ResponseType, topic, value);
+                object data = Decode(response, topic, value);
                 await OnDataEventHandlerAsync(this, new EventDataResult(true, "收到 Redis 消息", data)).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -3141,6 +3247,7 @@ namespace Snet.Redis
         private static string DescribeFailure(Exception exception) => exception switch
         {
             OperationCanceledException => "操作已取消",
+            InvalidDataException { Message: ConflictMessage or InvalidEntryMessage } => exception.Message,
             RedisConnectionException error => $"Redis 连接异常（{error.FailureType}）",
             TimeoutException => "Redis 操作超时",
             _ => $"Redis 操作异常（{exception.GetType().Name}）"
@@ -3236,30 +3343,49 @@ namespace Snet.Redis
         /// <returns>返回前缀 + 键</returns>
         private string GTAG(string key)
         {
-            return string.IsNullOrWhiteSpace(basics.TAG) ? key : $"{basics.TAG}{key}";
+            RequireKey(key);
+            string tag = basics.TAG;
+            return string.IsNullOrWhiteSpace(tag) ? key : $"{tag}{key}";
         }
 
-        /// <summary>
-        /// 转换为字符串
-        /// </summary>
-        /// <typeparam name="T">数据类型</typeparam>
+        /// <summary>批量操作只读取一次 TAG，外部惰性序列在枚举中更改配置也不能切换到其他键空间。</summary>
+        private RedisKey[] GetKeys(IEnumerable<string> keys)
+        {
+            string prefix = GTAG(string.Empty);
+            return keys.Select(key => (RedisKey)(prefix + RequireKey(key))).ToArray();
+        }
+
+        /// <summary>构建一次 MSET 的参数，校验全部键值后再交给 Redis 执行。</summary>
+        private KeyValuePair<RedisKey, RedisValue>[] GetPairs(IEnumerable<KeyValuePair<string, string>> pairs)
+        {
+            string prefix = GTAG(string.Empty);
+            return pairs.Select(pair => new KeyValuePair<RedisKey, RedisValue>(
+                prefix + RequireKey(pair.Key), RequireValue(pair.Value))).ToArray();
+        }
+
+        /// <summary>防止拼接前缀时将 null 静默转换为空键。</summary>
+        private static string RequireKey(string key) => key ?? throw new ArgumentNullException(nameof(key));
+
+        /// <summary>保留缺失字段的 null，区别于已存在的空字符串。</summary>
         /// <param name="list">数据列表</param>
         /// <returns>返回转为字符串后的数据列表</returns>
-        private static IEnumerable<string?> ConvertStrings<T>(IEnumerable<T> list) where T : struct
+        private static IEnumerable<string?> ConvertStrings(IEnumerable<RedisValue> list)
         {
-            if (list == null) throw new ArgumentNullException(nameof(list));
-            return list.Select(x => x.ToString());
+            ArgumentNullException.ThrowIfNull(list);
+            return list.Select(static x => (string?)x);
         }
 
-        /// <summary>
-        /// 模糊查询
-        /// </summary>
-        /// <param name="db">本次删除使用的同一个数据库快照。</param>
-        /// <param name="key">键</param>
-        private static Task<RedisResult> FuzzyQuery(IDatabase db, string key) => db.ScriptEvaluateAsync(LuaScript.Prepare(
-                " local res = redis.call('KEYS', @keypattern) " +
-                " return res "), new { @keypattern = key });
-
-
+        /// <summary>分批删除普通缓存键，跳过所有主题的流、租约和去重记录。使用字节前缀兼容二进制确认键。</summary>
+        private const string DeletePageScript = """
+            redis.replicate_commands()
+            local page = redis.call('SCAN', ARGV[1], 'MATCH', ARGV[2], 'COUNT', 256)
+            local prefix = ARGV[3]
+            for _, key in ipairs(page[2]) do
+                if string.sub(key, 1, #prefix) ~= prefix then
+                    redis.call('DEL', key)
+                end
+            end
+            return page[1]
+            """;
     }
 }

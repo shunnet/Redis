@@ -29,7 +29,7 @@
 
 ## Getting started
 
-Snet.Redis wraps StackExchange.Redis for .NET 10 and 11. Use `RedisOperate` for strings, hashes, lists, sets, sorted sets and SNET IMq messaging. Each example is a separate console program with implicit usings enabled. Use a dedicated development database. For the features described here, use a build that includes these changes.
+Snet.Redis wraps StackExchange.Redis for .NET 10 and 11. Use `RedisOperate` for strings, hashes, lists, sorted sets, key management and SNET IMq messaging. Each example is a separate console program with implicit usings enabled. Use a dedicated development database. For the features described here, use a build that includes these changes.
 
 ```sh
 dotnet add package Snet.Redis
@@ -55,6 +55,10 @@ if (!cache.StringSet("device:7", "ready")) throw new IOException();
 Console.WriteLine(cache.StringGet("device:7"));
 ```
 
+- Single string writes use `Expiry`. Batch `StringSet` uses MSET without a TTL. Batch writes and deletes capture `TAG` before enumeration. String and hash setters and generic list pushes reject null references. Use explicit deletion methods to remove values. Multi-field `HashGet` returns null for missing fields and preserves stored empty strings.
+- Synchronous `KeyDelete("prefix:*")` scans and deletes cache keys in pages, skipping internal keys starting with `Snet:Streams:{`. Each page runs independently. There is no snapshot across pages. Use wildcard deletion only in a dedicated database. An empty `TAG` can match all ordinary keys. Async single-key deletes and explicit key lists still use literal keys. Leave internal Streams keys untouched.
+- `Snet.Redis.Samples` defaults to localhost on port 6379. Set `SNET_REDIS_CONNECTION` to select a test server. The sample checks each XML round trip and cleans up only its own temporary key.
+
 ## Choosing a transport
 
 | IMq mode | Delivery | Publish result |
@@ -62,7 +66,9 @@ Console.WriteLine(cache.StringGet("device:7"));
 | `PubSub` (default) | Live broadcast. Offline subscribers miss messages. | Number of subscribers reported by Redis |
 | `Streams` (Redis 6.2+) | Messages stay in a stream. Consumers in a group share the work. Each group has its own position. | Message ID after Redis accepts the write or the local outbox stores it |
 
-Set `TransportMode` before opening the instance. Close and reopen after changing transport settings. Use `ProduceAsync`, `ConsumeAsync` and `UnConsumeAsync` through IMq. Native `Publish` and `Subscribe` always use Pub/Sub. A successful publish does not confirm downstream processing.
+Set `TransportMode` before opening the instance. Use `ProduceAsync`, `ConsumeAsync` and `UnConsumeAsync` through IMq. Native `Publish` and `Subscribe` always use Pub/Sub. A successful publish does not confirm downstream processing.
+
+The connection captures transport settings when opening. Close and reopen to change the database, response type or transport settings. During temporary disconnections `UnConsumeAsync` can cancel an existing subscription.
 
 ### Publish and consume on the same instance
 
@@ -104,9 +110,11 @@ catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
 
 ### Delivery and recovery
 
-- Use a stable, unique `SN` per worker. A new group starts at the oldest retained entry. Wait for all handlers to succeed. Missing acknowledgement, an exception or a failed event leaves the entry pending for retry. Acknowledging records intent. The plugin sends XACK after successful handling.
+- Use a stable, unique `SN` per worker. A new group starts at the oldest retained entry. `Acknowledge` records intent. The plugin sends XACK after successful handling. Unacknowledged, failed or malformed entries remain pending while valid entries in the batch can proceed. A malformed entry blocks trimming beyond it. Monitor `XPENDING` and check the producer.
+- Acknowledge only after the business operation succeeds. SNET catches `OperationCanceledException` in async event handlers. Explicitly set `e.Status = false` on cancellation or timeout, especially when handlers share the same event. If lease renewal fails, this subscription waits for the original callback to finish and skips its acknowledgement. Other consumers may still take over.
 - Delivery is at least once. Retry `ProduceStreamAsync` with the same topic, nonempty ID and identical bytes. A conflicting payload is rejected within the deduplication window. A crash after a business commit, an expired lease or a server clock jump can cause redelivery. Keep business operations idempotent.
 - An established session can persist pending writes while disconnected. Reopen with the same outbox path, endpoints, database and SN to replay them. A full or unwritable outbox can reject a publish. Protect the directory and monitor free space. Configure Redis persistence and capacity for your durability requirements. Avoid key eviction.
+- An offline success confirms local persistence only. If Redis detects different content for the same ID during replay, the original record is saved as a `.conflict` file and automatic retries stop. Monitor information events and review these files. If the rename fails, retries stop for this session. Inspect the remaining `.pending` file before reopening to prevent replay after the deduplication window expires.
 - `ResponseType` defaults to UTF-8 `Content`. Use `Bytes` for binary data or `ContentWithTopic` for text with its topic. Stream keys are independent of the ordinary cache prefix.
 
 ### Streams configuration
@@ -114,7 +122,7 @@ catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
 | Property | Default | Meaning |
 |---|---|---|
 | `StreamGroup` | `snet` | Consumer group |
-| `StreamClaimIdleMs` | 60000 | Minimum idle time before takeover, at least 1000 ms. Allow for scheduling pauses and clock skew. |
+| `StreamClaimIdleMs` | 60000 | Minimum idle time before takeover, at least 1000 ms. Allow for scheduling pauses and clock skew. After the first successful renewal for a long callback, each renewal grants at least 5000 ms. Following a crash, takeover must wait for that lease to expire. |
 | `StreamDedupSeconds` | 86400 | Positive deduplication window. Cover the longest expected retry and replay interval. |
 | `StreamMaxLength` | 0 | Retained entries per topic. Zero disables this limit. |
 | `StreamRetentionSeconds` | 0 | Retention age in seconds. Zero disables this limit. |

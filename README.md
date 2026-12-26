@@ -29,7 +29,7 @@
 
 ## 快速开始
 
-Snet.Redis 基于 StackExchange.Redis，面向 .NET 10 和 11。`RedisOperate` 提供字符串、哈希、列表、集合、有序集合操作和 SNET IMq 消息传输。以下示例为两个独立的控制台程序，启用隐式 using，建议在独立测试库运行。使用本文所述功能时，请选择包含对应改动的版本。
+Snet.Redis 基于 StackExchange.Redis，面向 .NET 10 和 11。`RedisOperate` 提供字符串、哈希、列表、有序集合、键管理和 SNET IMq 消息传输。以下示例为两个独立的控制台程序，启用隐式 using，建议在独立测试库运行。使用本文所述功能时，请选择包含对应改动的版本。
 
 ```sh
 dotnet add package Snet.Redis
@@ -55,6 +55,12 @@ if (!cache.StringSet("device:7", "ready")) throw new IOException();
 Console.WriteLine(cache.StringGet("device:7"));
 ```
 
+缓存操作的边界如下。
+
+- 单条字符串写入使用 `Expiry`，批量 `StringSet` 使用 MSET，不设置过期时间。批量写入和删除在枚举前固定 `TAG`。字符串、哈希写入和泛型列表入队拒绝 null 引用，清除数据请显式调用删除方法。多字段 `HashGet` 用 null 表示缺失字段，用空字符串表示已存的空值。
+- 同步 `KeyDelete("prefix:*")` 分页扫描并删除普通缓存键，跳过 `Snet:Streams:{` 开头的内部键。每页独立执行，无法提供跨页快照。仅在独立实例或业务专用库中使用通配删除，空 `TAG` 会匹配整个数据库的普通键。异步单键删除和批量按键删除仍按字面值执行。不要直接改动 Streams 内部键。
+- `Snet.Redis.Samples` 默认连接本机 6379，可用环境变量 `SNET_REDIS_CONNECTION` 指向测试库。示例逐次核对 XML，结束时仅清理本次运行的临时键。
+
 ## 选择传输模式
 
 | IMq 模式 | 投递行为 | 发布成功时的返回值 |
@@ -62,7 +68,7 @@ Console.WriteLine(cache.StringGet("device:7"));
 | `PubSub`（默认） | 在线广播，离线期间的消息不补发 | Redis 返回的订阅者数量 |
 | `Streams`（Redis 6.2 及以上） | 消息写入流，同组消费者分担任务，各组独立维护进度 | Redis 已接受写入或本机待发记录已落盘时返回消息 ID |
 
-打开实例前设置 `TransportMode`。修改传输参数后关闭并重新打开实例。IMq 使用 `ProduceAsync`、`ConsumeAsync` 和 `UnConsumeAsync`。原生 `Publish`、`Subscribe` 始终使用 Pub/Sub。发布成功不代表下游已处理完成。
+打开实例前设置 `TransportMode`。连接开始时复制传输参数，修改数据库、响应类型或传输配置后需关闭并重新打开实例。临时断线时仍可调用 `UnConsumeAsync` 取消当前会话的订阅。IMq 使用 `ProduceAsync`、`ConsumeAsync` 和 `UnConsumeAsync`。原生 `Publish`、`Subscribe` 始终使用 Pub/Sub。发布成功不代表下游已处理完成。
 
 ### 同一实例收发消息
 
@@ -104,9 +110,11 @@ catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
 
 ### 确认和断线恢复
 
-- 每个工作实例设置稳定且唯一的 `SN`。新消费组从仍保留的最早条目开始。`Acknowledge` 登记确认意图，全部回调成功后才提交 XACK。未确认、异常或事件状态失败会保留待确认记录，供后续重试。
+- 每个工作实例设置稳定且唯一的 `SN`。新消费组从仍保留的最早条目开始。`Acknowledge` 登记确认意图，全部回调成功后才提交 XACK。未确认、处理失败或格式无效的条目保留在待确认列表中，同批正常条目可以继续处理。格式错误会阻止清理越过该条目，请监控 `XPENDING` 并排查写入端。
+- 只在业务成功后登记确认。SNET 异步事件会捕获 `OperationCanceledException`，取消或超时时请显式设置 `e.Status = false`，尤其在多个处理器共用同一事件时。续租失败后当前订阅会等待原回调结束并放弃本次确认，其他消费者仍可能接管。
 - Streams 提供至少一次投递。重试 `ProduceStreamAsync` 时沿用同一主题、非空 ID 和相同字节。去重窗口内同 ID 不同内容会被拒绝。业务提交后确认前崩溃、租约过期或服务器时钟前跳都可能引发重投，业务端需持久化幂等。
 - 已建立的会话临时断线时可将消息写入本机待发目录。重启后使用相同目录、连接端点、数据库和 SN 才能恢复原记录。目录不可写或容量已满可能导致发布失败。限制目录访问权限并监控磁盘余量，根据可靠性要求配置 Redis 持久化、内存容量，并避免键被淘汰。
+- 离线写入成功只代表文件已落盘。补发时若 Redis 判定相同 ID 的内容冲突，原记录会另存为 `.conflict`，不再自动重发。请监控信息事件并人工核对冲突文件。若磁盘异常导致隔离失败，当前会话停止重试该文件，重开前必须先核对残留的 `.pending`，防止去重窗口到期后误发。
 - `ResponseType` 默认使用 UTF-8 文本 `Content`。二进制请选择 `Bytes`，需要主题及文本时选择 `ContentWithTopic`。流键与普通缓存前缀相互独立。
 
 ### Streams 配置
@@ -114,7 +122,7 @@ catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
 | 属性 | 默认值 | 说明 |
 |---|---|---|
 | `StreamGroup` | `snet` | 消费组名称 |
-| `StreamClaimIdleMs` | 60000 | 空闲接管间隔，至少 1000 毫秒。预留线程调度停顿和时钟误差。 |
+| `StreamClaimIdleMs` | 60000 | 空闲接管间隔，至少 1000 毫秒。预留线程调度停顿和时钟误差。长回调首次续租成功后，每次续租的有效期至少为 5000 毫秒。进程崩溃后需等租约到期才能接管。 |
 | `StreamDedupSeconds` | 86400 | 去重窗口，正整数秒。应覆盖最长重试和断线补发周期。 |
 | `StreamMaxLength` | 0 | 每个主题的目标保留条数，0 表示不限条数 |
 | `StreamRetentionSeconds` | 0 | 消息保留秒数，0 表示不限时长 |

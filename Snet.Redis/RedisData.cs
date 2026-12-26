@@ -31,6 +31,9 @@ namespace Snet.Redis
         /// </summary>
         public class Basics
         {
+            /// <summary>复制本次连接的参数。配置仅含值类型和不可变字符串，避免等待网络期间混用两份配置。</summary>
+            internal Basics Snapshot() => (Basics)MemberwiseClone();
+
             /// <summary>实例唯一标识，与宿主配置文件名中的标识保持一致。</summary>
             [Category("基础数据")]
             [Description("唯一标识符")]
@@ -47,7 +50,7 @@ namespace Snet.Redis
             /// </summary>
             [Description("连接字符串")]
             [Display(true, true, true, ParamModel.dataCate.text)]
-            public string ConnectStr { get; set; }
+            public string ConnectStr { get; set; } = string.Empty;
             /// <summary>
             /// 数据库ID
             /// </summary>
@@ -75,7 +78,7 @@ namespace Snet.Redis
             [Display(true, true, true, ParamModel.dataCate.text)]
             public string StreamGroup { get; set; } = "snet";
 
-            /// <summary>未确认消息允许接管前的空闲时间（毫秒），至少 1000。应大于正常批次处理时间。</summary>
+            /// <summary>未确认消息允许接管前的空闲时间（毫秒），至少 1000。应大于正常批次处理时间。长回调续租成功后，租约至少保留 5000 毫秒。</summary>
             [Description("待确认消息接管间隔（毫秒）")]
             [Display(true, true, true, ParamModel.dataCate.unmber)]
             public int StreamClaimIdleMs { get; set; } = 60000;
